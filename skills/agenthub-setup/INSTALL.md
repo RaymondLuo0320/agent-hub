@@ -1,5 +1,7 @@
 # Agent Hub 安装与验收
 
+[English](https://github.com/RaymondLuo0320/agent-hub/blob/main/docs/SETUP.en.md) | **简体中文**
+
 每位使用者有自己的 Hub、数据目录和飞书应用。Hub 负责 Web 和飞书话题路由；每台设备的 Node 负责读取该账号的会话索引、按需提供历史、调用本机 Agent。设备离线时不能远程执行新任务。Node 指设备端程序，Node.js 是它的运行环境。
 
 ## 1. 判断本次任务

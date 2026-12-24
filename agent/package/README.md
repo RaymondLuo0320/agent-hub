@@ -1,5 +1,7 @@
 # AgentHub Node 安装指南
 
+[English setup guide](https://github.com/RaymondLuo0320/agent-hub/blob/main/docs/SETUP.en.md#pair-a-device) | **简体中文**
+
 | 安装包 | 适用范围 | 需要准备 |
 | --- | --- | --- |
 | 轻量版 `agenthub-node-lite.zip` | Windows、Linux、macOS 共用 | 自备 Node.js 24.14 或更新版本 |

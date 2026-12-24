@@ -1,5 +1,7 @@
 # 飞书机器人私聊
 
+[English](https://github.com/RaymondLuo0320/agent-hub/blob/main/docs/SETUP.en.md#connect-feishu) | **简体中文**
+
 AgentHub 只和配置的一个所有者在机器人私聊中交互。每个打开的 Agent 会话拥有一张独立的 Card 2.0 根卡。私聊主界面用于选设备、项目和会话；在相应卡片的**话题内回复**才会发送消息给 Agent。机器人不使用群聊，不需要公网回调地址。
 
 ## 第一次配置：用 SDK 连接个人机器人

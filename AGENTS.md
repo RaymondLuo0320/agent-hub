@@ -1,6 +1,6 @@
 # Agent Hub 安装入口
 
-收到安装、添加设备或排障请求时，先读 `skills/agenthub-setup/SKILL.md` 和同目录的 `INSTALL.md`。飞书指令表在 `README.md`，应用配置在 `docs/FEISHU.md`。
+收到安装、添加设备或排障请求时，先读 `skills/agenthub-setup/SKILL.md` 和同目录的 `INSTALL.md`。中文飞书指令表在 `README.zh-CN.md`，应用配置在 `docs/FEISHU.md`。英文指令表和安装指南分别在 `README.md` 和 `docs/SETUP.en.md`。
 
 1. 确定本机是个人 Hub 主机、仅设备端，还是两者兼有。已有个人 Hub 只加设备；已有配对先查状态，不重新配对。使用日常运行 Agent 的账号。
 2. 只在缺少决策时询问：Hub 放在哪里、要接入哪些本机 Agent、是否配置个人飞书和登录自启。不要开启无关的协作功能。需要用户授权或输入密钥时，指出具体页面和操作，不让用户把密钥发到对话里。

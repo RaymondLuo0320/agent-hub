@@ -1,5 +1,7 @@
 # Agent Hub Antigravity Sidecar Bridge
 
+[English setup guide](https://github.com/RaymondLuo0320/agent-hub/blob/main/docs/SETUP.en.md#antigravity) | **简体中文**
+
 该 Sidecar 运行在 Antigravity 桌面端 App 内，仅通过本机回环 IPC（Windows 命名管道 / macOS & Linux 0600 Unix Socket）连接同一系统用户的 AgentHub Node，不监听公网端口、不接收 Hub 令牌，且启动时不会自动发送任何消息。
 
 ## 安装步骤
