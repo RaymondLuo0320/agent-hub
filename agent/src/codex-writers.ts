@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
 import { CodexRpcError, type CodexAppServerClient } from './codex-app-server.ts';
 import type { CodexDesktopClient } from './codex-desktop.ts';
+import { CodexPrompts } from './codex-prompts.ts';
 
 type Session = Pick<SessionMeta, 'localId' | 'cwd' | 'originator'>;
 type Desktop = Pick<CodexDesktopClient, 'sendMessage' | 'hasLoadedThread'>;
@@ -20,6 +21,7 @@ type Writer = {
 };
 
 export class CodexWriters {
+  readonly prompts = new CodexPrompts();
   private writers = new Map<string, Writer>();
   private queue = new Map<string, Promise<void>>();
   private watched = new WeakSet<CodexAppServerClient>();
@@ -46,6 +48,7 @@ export class CodexWriters {
     const client = await this.getClient();
     if (this.watched.has(client)) return client;
     this.watched.add(client);
+    this.prompts.attach(client, id => this.writers.get(id)?.client === client);
     client.on('turn/started', ({ threadId, turn }: { threadId?: string; turn?: { id?: string } } = {}) => {
       if (!threadId || !turn?.id) return;
       const writer = this.writers.get(threadId);
@@ -105,11 +108,11 @@ export class CodexWriters {
     finally { if (this.writers.get(threadId) === writer) this.writers.delete(threadId); }
   }
 
-  private async resume(client: CodexAppServerClient, id: string, cwd: string) {
+  private async resume(client: CodexAppServerClient, id: string, cwd: string, interactive: boolean) {
     // Unsubscribe can acknowledge before Codex has unlocked the rollout.
     // Retry only the explicit closing response, before any turn is sent.
     for (let backoff = 25; ; backoff *= 2) {
-      try { return await client.threadResume(id, cwd); }
+      try { return await client.threadResume(id, cwd, interactive); }
       catch (err) {
         if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'threadClosing') ||
             !client.isReady || backoff > 800) throw err;
@@ -144,9 +147,9 @@ export class CodexWriters {
     }
   }
 
-  async create(cwd: string, prompt: string | undefined, announce: (thread: { id: string; cwd: string }) => void) {
+  async create(cwd: string, prompt: string | undefined, announce: (thread: { id: string; cwd: string }) => void, interactive = false) {
     const client = await this.client();
-    const thread = await client.threadStart(cwd);
+    const thread = await client.threadStart(cwd, { interactive });
     await this.serial(thread.id, async () => {
       if (!client.isReady) throw new Error('Codex app-server 已断开');
       const writer: Writer = { client, fresh: true, active: new Set() };
@@ -157,7 +160,7 @@ export class CodexWriters {
     return thread;
   }
 
-  send(session: Session, text: string, beforeSend?: () => void) {
+  send(session: Session, text: string, beforeSend?: () => void, interactive = false) {
     const { localId: id } = session;
     return this.serial(id, async () => {
       if (session.originator === 'Codex Desktop') {
@@ -174,7 +177,7 @@ export class CodexWriters {
       }
       if (!writer) {
         const client = await this.client();
-        try { await this.resume(client, id, session.cwd); }
+        try { await this.resume(client, id, session.cwd, interactive); }
         catch (err) {
           if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'activeWriter')) throw err;
           const fromOrca = session.originator === 'orca_desktop';

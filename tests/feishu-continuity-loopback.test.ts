@@ -169,7 +169,7 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
     },
     async updateRoot(root, card) { patches.push({ root, card }); },
     async reply(root, body) { replies.push({ root, body }); },
-    async replyCard(root, body) { replies.push({ root, body }); },
+    async replyCard(root, body) { replies.push({ root, body }); return { message: `om_reply_${replies.length}` }; },
     async *streamResource(message, { type, key }) {
       downloads.push({ message, type, key });
       if (key === fileKey) yield* fixtureBytes(inputSize, inputPattern);
@@ -233,7 +233,7 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
     await once(server.listen(port, '127.0.0.1'), 'listening');
     const address = server.address();
     assert.ok(address && typeof address === 'object');
-    return { db, hub, topics, port: address.port, async receive(data: ReturnType<typeof incoming> | ReturnType<typeof recalled>) {
+    return { db, hub, topics, dm, port: address.port, async receive(data: ReturnType<typeof incoming> | ReturnType<typeof recalled>) {
       done = undefined;
       await dispatcher.invoke(data, { needCheck: false });
       await done;
@@ -529,6 +529,34 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
   await live.topics.flush();
   assert.deepEqual(replies.slice(previousReplies), expectedReplies, 'Restart does not replay the notice or recent Desktop turn');
   assert.equal(desktopCalls.length, previousCalls + 2, 'Restart does not resend the notice to the Agent');
+
+  const lastSeq = live.db.getSession(sessionId)!.lastSeq;
+  await fs.appendFile(rollout, jsonl([
+    event('event_msg', { type: 'task_started', turn_id: 'ask' }),
+    event('response_item', { type: 'function_call', name: 'request_user_input_async', arguments: 'PRIVATE', call_id: 'call_1' }),
+    event('event_msg', { type: 'item_completed', turn_id: 'ask', thread_id: localId, item: {
+      type: 'AgentMessage', delivery: 'async', id: 'call_1', questions: [{ title: '颜色？', options: ['红', '蓝'] }],
+    } }),
+    event('event_msg', { type: 'task_complete', turn_id: 'ask' }),
+  ]));
+  await waitFor('completed Desktop question', () => live.db.getSession(sessionId)?.lastSeq === lastSeq + 4);
+  await live.topics.flush();
+  const question = replies.at(-1)!;
+  assert.equal(question.root, root);
+  assert.match(JSON.stringify(question.body), /颜色？/);
+  assert.doesNotMatch(JSON.stringify(question.body), /PRIVATE/);
+  const choice = (question.body as any).body.elements.find((e: any) => e.tag === 'button' && e.text.content === '蓝');
+  const { command: action, token: answerToken } = choice.behaviors[0].value;
+  await live.dm.dispatch({ kind: 'action', action, token: answerToken, chat, root: `om_reply_${replies.length}`, eventId: 'action:choose' });
+  const answer = `<send_user_message_question_reply>\n${JSON.stringify([{
+    questionItemId: JSON.stringify(['request_user_input_async', 'call_1', 0]), question: '颜色？', answer: '蓝',
+  }])}\n</send_user_message_question_reply>`;
+  assert.deepEqual(sent().at(-1), expected(answer));
+  assert.equal(desktopCalls.length, previousCalls + 3);
+  await fs.appendFile(rollout, jsonl([message('user', delegated(answer))]));
+  await waitFor('Desktop answer consumed', () => live.db.getSession(sessionId)?.lastSeq === lastSeq + 5);
+  const history = await live.hub.readHistory(sessionId);
+  assert.doesNotMatch(JSON.stringify(history), /questionItemId|send_user_message_question_reply/);
 });
 
 test('Hub sends partial chunks while a slow download is actively progressing', { timeout: 5_000 }, async t => {

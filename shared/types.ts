@@ -15,6 +15,19 @@ export type TurnOutcome = 'success' | 'failure' | 'cancellation' | 'unverifiable
 export interface SessionTurnResult { seq: number; startSeq: number; outcome: TurnOutcome }
 export interface SessionControls { send: boolean; stop: boolean; model: boolean; create?: boolean }
 
+/** A live prompt, separate from public transcript rows. The provider RPC id stays on the Node. */
+export interface SessionInput {
+  id: string;
+  kind: 'question' | 'approval';
+  blocking: boolean;
+  questions: {
+    title: string;
+    text: string;
+    options: { label: string; description?: string }[];
+    allowText?: boolean;
+  }[];
+}
+
 export interface DeviceInfo {
   id: string;
   name: string;

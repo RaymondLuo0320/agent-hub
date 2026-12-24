@@ -285,7 +285,8 @@ test('bot transport uses stdin for contents and retains topic replies, file uplo
   assert.deepEqual(await transport.createRoot({ schema: '2.0' }, 'create-key'), { chat, root: 'om_fixture', thread: 'omt_fixture' });
   await transport.updateRoot('om_fixture', { schema: '2.0' });
   assert.deepEqual(await transport.reply('om_fixture', 'private reply', 'text-key'), { thread: 'omt_fixture' });
-  await transport.replyCard('om_fixture', { schema: '2.0' }, 'card-key');
+  assert.deepEqual(await transport.replyCard('om_fixture', { schema: '2.0' }, 'card-key'),
+    { message: 'om_fixture', thread: 'omt_fixture' });
   const fileKey = await transport.uploadFile('report.zip', bytes);
   await transport.replyFile('om_fixture', fileKey, 'file-key');
   assert.ok(cli.calls.every(({ args }) => args.includes(profile) && args.includes('bot')));
@@ -297,6 +298,14 @@ test('bot transport uses stdin for contents and retains topic replies, file uplo
 
   const wrongIdentity = fakeCli(() => ({ ok: true, identity: 'user', data: { chat_id: chat, message_id: 'om_fixture' } }));
   await assert.rejects(new FeishuCliTransport(wrongIdentity.start, scope).createRoot({}, 'stable-key'), /request failed/);
+});
+
+test('CLI forwards the answer input callback and keeps it bound to the child card', () => {
+  const token = '00000000-0000-4000-8000-000000000001';
+  const callback = { ...actionEvent, action_value: JSON.stringify({ command: 'answer', token }), input_value: '我的答案' };
+  assert.deepEqual(parseFeishuCliEvent(scope, cardKey, callback), {
+    kind: 'action', action: 'answer', token, chat, root: 'om_card', input: '我的答案', eventId: 'action:cli_callback',
+  });
 });
 
 test('CLI uploads a large staged file in place with its display name and leaves cleanup to the caller', async t => {

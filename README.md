@@ -55,6 +55,12 @@ I usually start with **`/devices`**.
 
 An indexed session isn't necessarily writable. Check the device status and look for `只读` (read-only). The stop button appears only for sessions that support it.
 
+### Answer Codex in a thread
+
+When Codex asks a question, choose an option or enter an answer on the card in the same Feishu thread. For a set of questions, the card submits your answers together after the last one. You can also approve or decline an operation. Approvals apply to a single operation or to the current turn for extra permissions.
+
+Update both the Hub and the Node running Codex. Agent Hub can answer requests on its own Codex connection and forward new asynchronous questions from a bridged desktop session. Handle blocking prompts owned by Codex Desktop in the desktop app.
+
 ## Feishu commands
 
 Send these in the **main chat with the bot**. Brackets indicate optional arguments; don't type the brackets. For quick access, add `/devices`, `/recent`, `/new`, and `/pair` to your bot's shortcuts.

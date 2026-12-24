@@ -16,6 +16,10 @@ interface PendingRequest {
   timer?: NodeJS.Timeout;
 }
 
+function threadConfig(interactive = false) {
+  return { thread_unload_delay_secs: 0, ...(interactive && { 'features.default_mode_request_user_input': true }) };
+}
+
 export class CodexRpcError extends Error {
   readonly method: string;
   readonly kind: 'activeWriter' | 'threadClosing' | 'notLoaded' | 'rejected';
@@ -101,7 +105,11 @@ export class CodexAppServerClient extends EventEmitter {
       }
       return;
     }
-    // 通知/服务器请求：{method, params}
+    // Server requests have their own ID space, even when an outgoing RPC has the same id.
+    if (msg.method && (typeof msg.id === 'string' || typeof msg.id === 'number')) {
+      this.emit('serverRequest', msg);
+      return;
+    }
     if (msg.method) this.emit(msg.method, msg.params);
   }
 
@@ -112,6 +120,10 @@ export class CodexAppServerClient extends EventEmitter {
 
   notify(method: string, params?: Record<string, unknown>) {
     this.sendLine(params === undefined ? { method } : { method, params });
+  }
+
+  respond(id: string | number, result: unknown) {
+    this.sendLine({ id, result });
   }
 
   request<T = any>(method: string, params?: Record<string, unknown>, timeoutMs = 30000): Promise<T> {
@@ -159,12 +171,13 @@ export class CodexAppServerClient extends EventEmitter {
 
   /** 创建新会话，返回确定的 threadId（不需要猜）。
    *  响应结构：{ thread: { id, cwd, ... } } */
-  async threadStart(cwd: string, opts: { model?: string; approvalPolicy?: string; sandbox?: string } = {}): Promise<{ id: string; cwd: string }> {
+  async threadStart(cwd: string, opts: { model?: string; approvalPolicy?: string; sandbox?: string; interactive?: boolean } = {}): Promise<{ id: string; cwd: string }> {
+    const { interactive, ...options } = opts;
     const result = await this.request('thread/start', {
       cwd,
       threadSource: 'user',
-      config: { thread_unload_delay_secs: 0 },
-      ...opts,
+      config: threadConfig(interactive),
+      ...options,
     }, 30000);
     // result.thread 包含完整 Thread 对象，id 在 thread.id
     const thread = result?.thread;
@@ -189,9 +202,9 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   /** 恢复已有会话。已有 writer 时返回明确错误。 */
-  async threadResume(threadId: string, cwd: string): Promise<unknown> {
+  async threadResume(threadId: string, cwd: string, interactive = false): Promise<unknown> {
     const result = await this.request('thread/resume', {
-      threadId, cwd, excludeTurns: true, config: { thread_unload_delay_secs: 0 },
+      threadId, cwd, excludeTurns: true, config: threadConfig(interactive),
     }, 15000);
     if (result?.thread?.id !== threadId) throw new Error('Codex 恢复回执与请求不匹配');
     return result;

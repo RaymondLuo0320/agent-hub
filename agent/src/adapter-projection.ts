@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { publicMessage, type HistoryPage, type HistoryReadOptions, type SessionMeta, type SessionMessage, type SessionTurnResult } from '../../shared/types.ts';
+import { publicMessage, type HistoryPage, type HistoryReadOptions, type SessionMeta, type SessionMessage, type SessionTurnResult, type SessionInput } from '../../shared/types.ts';
 
 type Segment = readonly [file: string, fingerprint: string];
 export type FileSession = SessionMeta & {
   file: string; files?: string[]; revision?: string; historyRevision?: string; segments?: Segment[]; generation?: string;
 };
-export type Projection = { meta: FileSession; messages: SessionMessage[]; results?: SessionTurnResult[] };
+export type InputEvent = { type: 'question'; itemId: string; questions: SessionInput['questions'] }
+  | { type: 'clear' } | { type: 'answered'; itemId: string };
+export type Projection = { meta: FileSession; messages: SessionMessage[]; results?: SessionTurnResult[]; inputs?: InputEvent[] };
 interface Cursor {
   id: string;
   identity: string;
@@ -23,6 +25,7 @@ interface Snapshot {
   from: number;
   pending?: SessionMessage[];
   results?: SessionTurnResult[];
+  inputs?: InputEvent[];
 }
 class HistoryChanged extends Error {}
 
@@ -141,7 +144,7 @@ export abstract class FileAdapter {
     const historyRevision = JSON.stringify([segments.slice(0, -1), tail, identity(stat)]);
     const next = { id, identity: identity(stat), size: stat.size, count: result.meta.lastSeq, segments, digest, generation };
     const entry = { stamp, cursor: next, meta: { ...result.meta, revision: stamp, historyRevision, segments, generation },
-      from, pending: result.messages, results: result.results };
+      from, pending: result.messages, results: result.results, inputs: result.inputs };
     if (mode !== 'history') this.cache.set(file, entry);
     return entry;
   }
@@ -194,6 +197,7 @@ export abstract class FileAdapter {
     if (!entry) return;
     entry.pending = undefined;
     entry.results = undefined;
+    entry.inputs = undefined;
     this.advance(entry);
   }
 
@@ -217,6 +221,13 @@ export abstract class FileAdapter {
     const hasMore = matching.length > messages.length;
     const nextBeforeSeq = fromSeq === undefined && hasMore ? messages[0]?.seq : undefined;
     return { messages, generation, throughSeq: entry.meta.lastSeq, hasMore, nextBeforeSeq };
+  }
+
+  takeInputs(file: string): InputEvent[] {
+    const entry = this.cache.get(file);
+    const inputs = entry?.inputs ?? [];
+    if (entry) entry.inputs = undefined;
+    return inputs;
   }
 
   takeResults(file: string): SessionTurnResult[] {

@@ -12,6 +12,7 @@ import { FeishuLegacyFrameError, NodeCommandNotDispatchedError, type Hub, type S
 import { sessionResultCard, sessionTopicCard, type FeishuScope, type FeishuEvent, type FeishuTransport } from './feishu.ts';
 import { FeishuFeedback, promptKey, unwrapDesktopInput } from './feishu-feedback.ts';
 import { FeishuRecall, feishuEventRetention } from './feishu-recall.ts';
+import { FeishuInputs } from './feishu-inputs.ts';
 import { recentLimit } from './history.ts';
 import { isFeishuTextSession, isHistoryOnlyAgent, isReadOnlySession } from './session-capabilities.ts';
 
@@ -76,7 +77,8 @@ export class FeishuTopics {
   private db: HubDB;
   private hub: Pick<Hub, 'sendToSession' | 'stopSession'> &
     Partial<Pick<Hub, 'readFeishuExport' | 'streamFeishuExport' | 'writeFeishuImport' | 'writeFeishuImportStream' |
-      'hermesFeishuExportId' | 'watchTopic' | 'trimHistory' | 'readHistory'>>;
+      'hermesFeishuExportId' | 'watchTopic' | 'trimHistory' | 'readHistory' | 'answerInput'>>;
+  private inputs: FeishuInputs;
   private transport: FeishuTransport;
   private feedback: FeishuFeedback;
   private recall: FeishuRecall;
@@ -96,6 +98,10 @@ export class FeishuTopics {
     this.transport = transport;
     this.chat = cfg.owner;
     this.scope = `dm:${cfg.appId}:${cfg.tenant ?? ''}:${cfg.owner}`;
+    this.inputs = new FeishuInputs(transport, id => {
+      const row = this.find(id);
+      if (row?.mode === 'active' && row.root && row.dm_chat) return { root: row.root, chat: row.dm_chat };
+    }, (id, input, answers) => hub.answerInput!(id, input, answers));
     this.feedback = new FeishuFeedback(transport, this.db.db, this.scope);
     this.recall = new FeishuRecall(this.db.db, this.scope);
     this.db.db.exec(`
@@ -225,6 +231,7 @@ export class FeishuTopics {
         this.feedback.clearTopic(row.id);
       }
       this.replayedDialogue.delete(sessionId);
+      this.inputs.sync(sessionId, []);
       if (released) this.hub.trimHistory?.(sessionId);
     }
     this.hub.watchTopic?.(sessionId, mode === 'active');
@@ -392,6 +399,8 @@ export class FeishuTopics {
   observe(change: SessionChange) {
     const row = this.find(change.id);
     if (!row) return;
+    if (change.rewritten) this.inputs.sync(change.id, []);
+    if (row.mode === 'active' && change.inputs) this.inputs.sync(change.id, change.inputs);
     const replacementSeq = change.cause === 'replacement' ? this.db.getSession(row.session_id)?.lastSeq ?? 0 : undefined;
     if (replacementSeq !== undefined) {
       this.replays.delete(row.id);
@@ -542,6 +551,7 @@ export class FeishuTopics {
           AND p.id=(SELECT id FROM feishu_posts WHERE topic_id=t.id ORDER BY ${postOrder} LIMIT 1))
         ORDER BY t.id LIMIT 8`).all(this.scope, this.chat, now) as Topic[];
       await Promise.all(pending.map(row => this.publishPosts(row, now)));
+      await this.inputs.flush(now);
     } finally { this.flushing = false; }
   }
 
@@ -555,7 +565,7 @@ export class FeishuTopics {
       return;
     }
     const device = this.db.listDevices().find(d => d.id === session.deviceId)?.name ?? session.deviceId;
-    const status = row.live_status ?? session.status;
+    const status = this.inputs.waiting(row.session_id) ? 'waiting_input' : row.live_status ?? session.status;
     const label = status === 'idle' && session.outcome ? outcomeNames[session.outcome] : statusNames[status as keyof typeof statusNames] ?? '未知';
     const canStop = !isHistoryOnlyAgent(session.agent) && session.originator !== 'Codex Desktop' && session.controls?.stop !== false
       && (status === 'running' || status === 'waiting_input');
@@ -968,6 +978,7 @@ export class FeishuTopics {
     }
     if (event.kind === 'action' && event.action === 'select') return;
     if (!this.claim(event.eventId, now)) return;
+    if (event.kind === 'action' && event.action === 'answer') return this.inputs.answer(event);
     const row = this.db.db.prepare(`SELECT * FROM feishu_topics WHERE scope=? AND chat=? AND dm_chat=? AND mode='active'
       AND root IS NOT NULL AND (root=? OR (? IS NULL AND thread=?)) AND (thread IS NULL OR ? IS NULL OR thread=?)`)
       .get(this.scope, this.chat, event.chat, event.root ?? null, event.root ?? null, thread ?? null,

@@ -8,12 +8,13 @@ import { allowedHost } from './http.ts';
 import { cachedHistory, recentLimit, recentTurns, validHistoryOptions, type HubHistoryPage } from './history.ts';
 import { envelope, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
   type NodeClaudeFinishedPayload, type NodeHermesFinishedPayload, type SessionMessage, type SessionMeta, type SessionStatus,
-  type SessionTurnResult, type PeerBinding } from '../../shared/types.ts';
+  type SessionTurnResult, type PeerBinding, type SessionInput } from '../../shared/types.ts';
 import { exportBasename, FEISHU_CHUNK_BYTES } from '../../shared/feishu-export.ts';
 import { isFeishuTextSession, isHistoryOnlyAgent, isKnownAgent, isReadOnlySession,
   isSendableHermesSession, isWritableAgent } from './session-capabilities.ts';
 
 export type SessionChange = { id: string; cause: 'update' | 'replacement'; state?: LiveState;
+  inputs?: SessionInput[];
   prompts?: SessionMessage[]; progress?: SessionMessage[]; results?: SessionTurnResult[]; rewritten?: boolean;
   generationChanged?: boolean; syntheticResult?: SessionTurnResult & { agent: 'claude-code' | 'hermes' } };
 
@@ -29,6 +30,7 @@ export class NodeCommandNotDispatchedError extends Error {}
 interface LiveCursor {
   generation: string;
   throughSeq: number;
+  inputs?: SessionInput[];
   lastClaudeFinish?: string;
   hermesFinishes?: Set<string>;
   hermesExportId?: string;
@@ -114,7 +116,10 @@ export class Hub {
 
   private onNode(ws: WebSocket, deviceId: string, remoteAddress?: string) {
     const previous = this.nodes.get(deviceId);
-    if (previous) previous.ws.close(4002, 'replaced');
+    if (previous) {
+      this.clearInputs(previous);
+      previous.ws.close(4002, 'replaced');
+    }
     this.nodes.set(deviceId, { ws, remoteAddress, history: false, live: new Map(), claudeProjects: new Map(), hermesProjects: new Map(),
       hermesCreates: new Map() });
     this.db.touchDevice(deviceId);
@@ -132,6 +137,7 @@ export class Hub {
         if (request.ws === ws) request.reject(new Error('设备已断开，操作结果未知'));
       }
       if (this.nodes.get(deviceId)?.ws !== ws) return;
+      this.clearInputs(this.nodes.get(deviceId)!);
       this.nodes.delete(deviceId);
       console.log(`[hub] node disconnected: ${deviceId}`);
       this.broadcastDevices();
@@ -358,6 +364,14 @@ export class Hub {
         }
         break;
       }
+      case 'session.inputs': {
+        const id = this.db.resolveNodeSession(deviceId, p.sessionId, p.agent);
+        const cursor = id && connection.live.get(id);
+        if (!id || !cursor || !this.isWatched(id)) break;
+        cursor.inputs = p.inputs;
+        if (this.topicWatches.has(id)) this.notify({ id, cause: 'update', inputs: p.inputs });
+        break;
+      }
       case 'session.liveState': {
         const sid = this.db.resolveNodeSession(deviceId, p.sessionId, p.agent);
         if (!sid) break;
@@ -448,6 +462,12 @@ export class Hub {
     return false;
   }
 
+  private clearInputs(connection: NodeConn) {
+    for (const [id, cursor] of connection.live) {
+      if (cursor.inputs?.length) this.notify({ id, cause: 'update', inputs: [] });
+    }
+  }
+
   private refreshWatches(deviceId: string) {
     const connection = this.nodes.get(deviceId);
     if (!connection?.history || connection.ws.readyState !== WebSocket.OPEN) return;
@@ -468,8 +488,11 @@ export class Hub {
 
   watchTopic(sessionId: string, active: boolean): void {
     const deviceId = this.db.getSession(sessionId)?.deviceId;
-    if (active && deviceId) this.topicWatches.add(sessionId);
-    else {
+    if (active && deviceId) {
+      this.topicWatches.add(sessionId);
+      const inputs = this.nodes.get(deviceId)?.live.get(sessionId)?.inputs;
+      if (inputs?.length) this.notify({ id: sessionId, cause: 'update', inputs });
+    } else {
       this.topicWatches.delete(sessionId);
       this.releaseHistory(sessionId);
     }
@@ -482,6 +505,9 @@ export class Hub {
 
   private releaseHistory(sessionId: string): void {
     if (!this.isWatched(sessionId) && this.db.historyGeneration(sessionId) !== undefined) {
+      const session = this.db.getSession(sessionId);
+      const cursor = session && this.nodes.get(session.deviceId)?.live.get(sessionId);
+      if (cursor) delete cursor.inputs;
       this.db.trimHistory(sessionId, false);
     }
   }
@@ -708,7 +734,7 @@ export class Hub {
 
   async createSession({ deviceId, agent, cwd, prompt, group, agentPreset }: {
     deviceId: string; agent: string; cwd: string; prompt?: string; group?: string; agentPreset?: string;
-  }, feishuCreate?: { source: 'feishu'; localId: string }) {
+  }, feishuCreate?: { source: 'feishu'; localId?: string }) {
     if (!isKnownAgent(agent) || typeof deviceId !== 'string' || typeof cwd !== 'string'
       || !cwd || !this.db.listProjectSessions(deviceId, agent, cwd, 1).length) throw new Error('该项目未在所选设备上登记');
     if (agent === 'hermes') {
@@ -720,12 +746,13 @@ export class Hub {
       if (!this.canCreateClaude(deviceId, cwd)) throw new Error('该项目只读');
       if (prompt !== undefined) throw new Error('请在新会话话题中发送第一条消息');
     } else if (!isWritableAgent(agent)) throw new Error('该项目只读');
-    const created = await this.callNode(deviceId, 'session.create', { deviceId, agent, cwd, prompt, group, agentPreset });
+    const created = await this.callNode(deviceId, 'session.create', { deviceId, agent, cwd, prompt, group, agentPreset,
+      ...(agent === 'codex' && feishuCreate && { source: feishuCreate.source }) });
     if (typeof created?.localId !== 'string' || !created.localId) throw new Error('设备未确认新会话');
     return { ...created, sessionId: this.db.resolveNodeSession(deviceId, created.localId, agent) };
   }
 
-  private async createHermesSession(deviceId: string, cwd: string, localId: string) {
+  private async createHermesSession(deviceId: string, cwd: string, localId?: string) {
     const agent = 'hermes';
     const connection = this.nodes.get(deviceId)!;
     const { ws, hermesCreates } = connection;
@@ -751,6 +778,12 @@ export class Hub {
     } finally {
       hermesCreates.delete(localId);
     }
+  }
+
+  async answerInput(sessionId: string, inputId: string, answers: string[]): Promise<void> {
+    const s = this.db.getSession(sessionId);
+    if (!s) throw new NodeCommandNotDispatchedError('找不到会话');
+    await this.callNode(s.deviceId, 'session.answer', { sessionId: s.localId, agent: s.agent, inputId, answers });
   }
 
   async stopSession(sessionId: string): Promise<void> {

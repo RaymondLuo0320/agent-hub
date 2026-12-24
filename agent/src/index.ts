@@ -175,6 +175,12 @@ export async function main(options: NodeOptions = {}) {
     if (connected && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   }
 
+  function publishInputs(sessionId: string) {
+    if (!liveWatches.has(`codex:${sessionId}`)) return;
+    send(envelope('session.inputs', { sessionId, agent: 'codex', inputs: codexWriters.prompts.list(sessionId) }));
+  }
+  codexWriters.prompts.onChange = publishInputs;
+
   function connect() {
     const url = new URL(`${hub}/ws/node`);
     url.search = new URLSearchParams({ deviceId: cfg.deviceId, token: cfg.token }).toString();
@@ -252,6 +258,7 @@ export async function main(options: NodeOptions = {}) {
             for (const key of liveWatches) {
               if (!next.has(key)) {
                 liveWatches.delete(key);
+                if (key.startsWith('codex:')) codexWriters.prompts.clearAsync(key.slice('codex:'.length));
                 lastStates.delete(key);
               }
             }
@@ -264,6 +271,9 @@ export async function main(options: NodeOptions = {}) {
               for (const key of hermesBoundaries) hermesResync.add(key);
             }
             liveWatches = next;
+            for (const { agent, sessionId } of p.sessions) {
+              if (agent === 'codex' && codexWriters.prompts.list(sessionId).length) publishInputs(sessionId);
+            }
             reply(); break;
           }
           case 'session.history': {
@@ -384,7 +394,7 @@ export async function main(options: NodeOptions = {}) {
             };
             if (session.agent === 'dsh') reply(await dsh().prompt(session.localId, p.text, beforeSend));
             else if (session.agent === 'codex') {
-              await codexWriters.send(session, p.text, beforeSend);
+              await codexWriters.send(session, p.text, beforeSend, p.source === 'feishu');
               reply({ delivery: 'accepted' });
             } else if (session.agent === 'antigravity' && antigravityBridge) {
               await antigravityBridge.send(session, msg.id, p.text, beforeSend);
@@ -468,9 +478,19 @@ export async function main(options: NodeOptions = {}) {
               announce({ id: localId, cwd: p.cwd });
               reply({ localId, agent: p.agent, cwd: p.cwd, createdVia });
             } else {
-              const { id: localId, cwd } = await codexWriters.create(p.cwd, typeof p.prompt === 'string' ? p.prompt : undefined, announce);
+              const { id: localId, cwd } = await codexWriters.create(p.cwd, typeof p.prompt === 'string' ? p.prompt : undefined,
+                announce, p.source === 'feishu');
               reply({ localId, agent: p.agent, cwd, createdVia });
             }
+            break;
+          }
+          case 'session.answer': {
+            const session = lookup(p.sessionId, p.agent);
+            if (session.agent !== 'codex') throw new Error('此 Agent 不支持卡片答复');
+            // An answer or a new turn in Desktop can arrive between two file polls.
+            if (codexWriters.prompts.isAsync(p.inputId)) sync(false, new Set([`codex:${session.localId}`]), 'codex');
+            await codexWriters.prompts.answer(session.localId, p.inputId, p.answers);
+            reply();
             break;
           }
           case 'session.cancel': {
@@ -515,6 +535,9 @@ export async function main(options: NodeOptions = {}) {
       inbox.disconnect();
       const cleaned = feishu.close();
       connected = false;
+      for (const key of liveWatches) {
+        if (key.startsWith('codex:')) codexWriters.prompts.clearAsync(key.slice('codex:'.length));
+      }
       liveWatches.clear();
       if (code === 4001 || code === 4002) {
         console.error('[node] Hub rejected credentials or another Node took this device ID');
@@ -864,6 +887,7 @@ export async function main(options: NodeOptions = {}) {
         if (deferHermes) continue;
         if (adapterName && only && !only.has(key)) continue;
         syncedFiles.delete(key);
+        if (adapter instanceof CodexAdapter) codexWriters.prompts.clearAsync(id);
         if (adapter === hermes) hermesResync.delete(key);
         if (dshApiProxy && adapter.name === 'dsh') dshFileVersions.delete(id);
         if (adapter !== claude || !claudeWriters!.get(id)) {
@@ -887,9 +911,11 @@ export async function main(options: NodeOptions = {}) {
           continue;
         }
         if (s.agent === 'codex') {
+          if (codexWriters.prompts.list(s.localId).some(input => input.blocking)) s.status = 'waiting_input';
           s.controls = s.originator === 'Codex Desktop'
             ? { send: desktop, stop: false, model: false }
             : { send: cli, stop: codexWriters.canCancel(s.localId), model: false };
+          if (!s.controls.send) codexWriters.prompts.clearAsync(s.localId);
         } else if (s.agent === 'antigravity') {
           s.controls = antigravityControls(s.localId);
         } else if (s.agent !== 'dsh') s.controls = { send: false, stop: false, model: false };
@@ -901,6 +927,7 @@ export async function main(options: NodeOptions = {}) {
           unattributed && revision !== prev?.revision;
         try {
           if (baseline || !liveWatches.has(key)) {
+            if (adapter instanceof CodexAdapter && baseline) codexWriters.prompts.clearAsync(s.localId);
             adapter.discard(s.localId, file, revision);
             hermesResync.delete(key);
             hermesBoundaries?.delete(key);
@@ -908,6 +935,11 @@ export async function main(options: NodeOptions = {}) {
           else if (revision !== prev?.revision || (!prev && provisional.has(key))) {
             const messages = adapter.readNew(s.localId, file, revision).map(publicMessage).filter(m => m !== null);
             const results = adapter.takeResults(file);
+            if (adapter instanceof CodexAdapter) {
+              const inputs = adapter.takeInputs(file);
+              if (s.controls?.send) codexWriters.prompts.project(s.localId, inputs,
+                text => codexWriters.send(lookup(s.localId, 'codex'), text, undefined, true));
+            }
             if (messages.length || results.length) send(envelope('session.append', {
               sessionId: s.localId, agent: s.agent, messages, generation, replace: false, lastSeq: s.lastSeq,
               ...(results.length ? { results } : {}),

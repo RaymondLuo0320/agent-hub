@@ -119,7 +119,7 @@ test('Feishu SDK transport addresses only the owner and never falls back from th
   const connector = new FeishuConnector(cfg, {
     async create(input) { calls.push(input); return { code: 0, data: { message_id: 'om_root', chat_id: chat } }; },
     async patch(input) { calls.push(input); return { code: 0 }; },
-    async reply(input) { calls.push(input); return { code: 0, data: { thread_id: 'omt_root' } }; },
+    async reply(input) { calls.push(input); return { code: 0, data: { thread_id: 'omt_root', message_id: 'om_reply' } }; },
   }, {
     async create(input) {
       const { file_type, file_name, file } = input!.data;
@@ -136,7 +136,7 @@ test('Feishu SDK transport addresses only the owner and never falls back from th
   assert.deepEqual(await connector.createRoot(card, 'stable-key'), { root: 'om_root', chat, thread: undefined });
   await connector.updateRoot('om_root', card);
   assert.deepEqual(await connector.reply('om_root', 'contents', 'stable-reply'), { thread: 'omt_root' });
-  assert.deepEqual(await connector.replyCard('om_root', card, 'stable-card'), { thread: 'omt_root' });
+  assert.deepEqual(await connector.replyCard('om_root', card, 'stable-card'), { thread: 'omt_root', message: 'om_reply' });
   const fileKey = await connector.uploadFile('report.zip', fileBytes);
   assert.deepEqual(await connector.replyFile('om_root', fileKey, 'stable-file'), { thread: 'omt_root' });
   assert.deepEqual(calls, [

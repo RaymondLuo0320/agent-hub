@@ -39,7 +39,7 @@ export type FeishuAttachment = { type: 'image' | 'file'; key: string; name: stri
 export type FeishuEvent =
   | (DMEvent & { kind: 'text'; message: string; root?: string; thread?: string; related: boolean; text: string;
     attachments?: FeishuAttachment[]; textWithMentions?: string })
-  | (DMEvent & { kind: 'action'; root: string; action: 'stop' | 'replay' | 'select'; token?: string })
+  | (DMEvent & { kind: 'action'; root: string; action: 'stop' | 'replay' | 'select' | 'answer'; token?: string; input?: string })
   | (DMEvent & { kind: 'recall'; message: string });
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -164,11 +164,14 @@ export function parseFeishuEvent(cfg: FeishuScope, type: FeishuEvent['kind'], da
     || !validId(data.event_id, '')) return;
   const value = action?.value;
   if (value?.command !== 'stop' && value?.command !== 'replay'
-    && !(value?.command === 'select' && typeof value.token === 'string' && /^[a-f\d-]{36}$/.test(value.token))) return;
+    && !((value?.command === 'select' || value?.command === 'answer') &&
+      typeof value.token === 'string' && /^[a-f\d-]{36}$/.test(value.token))) return;
   return {
     kind: 'action', eventId: `action:${data.event_id}`, chat: context.open_chat_id,
     ...(ownerId && { ownerId }),
-    root: context.open_message_id, action: value.command, token: value.command === 'select' ? value.token : undefined,
+    root: context.open_message_id, action: value.command,
+    token: value.command === 'select' || value.command === 'answer' ? value.token : undefined,
+    ...(value.command === 'answer' && typeof action.input_value === 'string' && { input: action.input_value }),
   };
 }
 
@@ -205,7 +208,7 @@ export interface FeishuTransport {
   createRoot(card: unknown, idempotencyKey: string): Promise<FeishuRoot>;
   updateRoot(root: string, card: unknown): Promise<void>;
   reply(root: string, text: string, idempotencyKey: string): Promise<{ thread?: string } | void>;
-  replyCard?(root: string, card: unknown, idempotencyKey: string): Promise<{ thread?: string } | void>;
+  replyCard?(root: string, card: unknown, idempotencyKey: string): Promise<{ thread?: string; message?: string } | void>;
   uploadFile?(name: string, bytes: Buffer): Promise<string>;
   uploadFilePath?(name: string, path: string): Promise<string>;
   replyFile?(root: string, key: string, idempotencyKey: string): Promise<{ thread?: string } | void>;
@@ -534,6 +537,10 @@ export class FeishuConnector implements FeishuTransport {
       data: { msg_type: msgType, content: JSON.stringify(content), reply_in_thread: true, uuid: idempotencyKey } });
     check(result);
     const thread = result.data?.thread_id;
+    const message = result.data?.message_id;
+    if (msgType === 'interactive' && validId(message, 'om_')) {
+      return { message, ...((validId(thread, 'omt_') || validId(thread, 'om_')) && { thread }) };
+    }
     if (validId(thread, 'omt_') || validId(thread, 'om_')) return { thread };
   }
 }

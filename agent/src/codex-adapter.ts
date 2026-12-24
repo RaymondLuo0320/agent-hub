@@ -3,7 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import type { SessionMessage, SessionStatus, SessionTurnResult, TurnOutcome } from '../../shared/types.ts';
-import { FileAdapter, fingerprint, injectedText, publicText, type FileSession, type Projection } from './adapter-projection.ts';
+import { FileAdapter, fingerprint, injectedText, publicText, type FileSession, type Projection, type InputEvent } from './adapter-projection.ts';
+import { asyncQuestions } from './codex-prompts.ts';
 import { displayedLetter, displayedReply } from './peer-answer.mjs';
 
 export interface CodexSessionFile { sessionId: string; file: string; files?: string[] }
@@ -133,6 +134,29 @@ function terminal(type: unknown): TurnOutcome | undefined {
 
 const statusText = { success: '执行完成', cancellation: '执行已中断', failure: '执行失败', unverifiable: '结果未确认' };
 
+// Only completed, structured questions are actionable. Raw tool calls may be rejected by Codex.
+function collectInputs(e: CodexEvent, inputs: InputEvent[]) {
+  const p = e.payload;
+  if (e.type === 'event_msg') {
+    if (p?.type === 'item_completed' && p.item?.type === 'AgentMessage' && p.item.delivery === 'async' && p.item.questions?.length) {
+      inputs.push({ type: 'question', itemId: p.item.id, questions: asyncQuestions(p.item.questions) });
+    } else if (p?.type === 'task_started' || p?.type === 'turn_started' || ['failure', 'cancellation'].includes(terminal(p?.type) ?? '')) {
+      inputs.push({ type: 'clear' });
+    }
+  } else if (e.type === 'response_item' && p?.type === 'message' && p.role === 'user') {
+    const text = publicText(p.content, 'input_text');
+    const reply = text.match(/<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/);
+    if (reply) {
+      try {
+        for (const { questionItemId } of JSON.parse(reply[1])) {
+          const [type, itemId] = JSON.parse(questionItemId);
+          if (type === 'request_user_input_async') inputs.push({ type: 'answered', itemId });
+        }
+      } catch { /* Not a structured reply. */ }
+    } else if (/^\s*<turn_aborted>/i.test(text)) inputs.push({ type: 'clear' });
+  }
+}
+
 function projection(e: CodexEvent): { role: string; text: string } | null {
   const p = e.payload;
   if (e.type === 'event_msg') {
@@ -148,6 +172,7 @@ function projection(e: CodexEvent): { role: string; text: string } | null {
       if (p.phase != null && !['final_answer', 'commentary'].includes(p.phase)) return null;
       if (p.role === 'assistant' && /^\s*##\s+(?:Task and user intent|任务和用户意图)\b/i.test(publicText(p.content, 'output_text'))) return null;
       const text = publicText(p.content, p.role === 'user' ? 'input_text' : 'output_text', p.role === 'user');
+      if (p.role === 'user' && /^\s*<codex_delegation>[\s\S]*?<input>\s*<send_user_message_question_reply>/.test(text)) return null;
       if (!text.trim() || (p.role === 'user' && injectedText(text))) return null;
       return { role: p.role, text };
     }
@@ -214,12 +239,14 @@ export class CodexAdapter extends FileAdapter {
     }
     if (!meta) return null;
     const messages: SessionMessage[] = [];
+    const inputs: InputEvent[] = [];
     const results: SessionTurnResult[] = [];
     let title = '', turn: string | undefined;
     let startSeq = 0, reported = false;
     let answeringLetter = false;
     let status: SessionStatus = 'idle', outcome: TurnOutcome | undefined;
     for (const [i, e] of events.entries()) {
+      if (i >= from) collectInputs(e, inputs);
       const p = e.payload;
       const body = projection(e);
       const isStart = e.type === 'event_msg' && (p?.type === 'task_started' || p?.type === 'turn_started');
@@ -258,7 +285,7 @@ export class CodexAdapter extends FileAdapter {
       if (body && i >= from) messages.push({ sessionId: localId, seq: i + 1, time: Date.parse(e.timestamp) || stat.mtimeMs,
         ...body, kind: body.role === 'system' ? 'status' : body.role });
     }
-    return { messages, results, meta: { id: '', deviceId: '', localId, agent: this.name, title: title || localId.slice(0, 8),
+    return { messages, results, inputs, meta: { id: '', deviceId: '', localId, agent: this.name, title: title || localId.slice(0, 8),
       cwd: typeof meta.cwd === 'string' ? meta.cwd : '', originator,
       createdAt: typeof meta.timestamp === 'string' ? Date.parse(meta.timestamp) || stat.birthtimeMs : stat.birthtimeMs,
       updatedAt: Math.max(...files.map(part => fs.statSync(part).mtimeMs)), lastSeq: events.length, status, outcome, file, files } };

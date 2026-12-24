@@ -43,7 +43,7 @@ skills/agenthub-setup/SKILL.md，帮我安装个人 Agent Hub。
 
 | Agent | 怎么用 | 注意事项 |
 | --- | --- | --- |
-| Codex | 选择已有会话或新建，在飞书和电脑间接续 | 桌面端持有会话时需要可用的本机桥接。遇到占用先等当前任务结束，不必急着分叉 |
+| Codex | 选择已有会话或新建，在飞书和电脑间接续。在[话题卡片](docs/FEISHU.md#在原话题回答-codex)上回答问题和审批操作 | 桌面端持有会话时需要可用的本机桥接。桌面端独占的阻塞式请求仍需在桌面端处理 |
 | Claude Code | 用已登录的本机 CLI 在原项目目录续聊或新建 | 先退出正在使用同一会话的终端，避免两端同时写入 |
 | Antigravity | 打开已有桌面 App 会话，启用 [Sidecar](integration/antigravity-sidecar/README.md) 后可发文字 | 首版在 Windows App 验证。独立 IDE 或桥接离线时只读，暂不支持新建、停止、附件和切模型 |
 | DSH | 接入本机连接插件，或使用支持 API Proxy 的 Linux 版本 | 未配置写入通道时只同步。见[设备端配置](agent/package/README.md#本机-agent) |

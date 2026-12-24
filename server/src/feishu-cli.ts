@@ -107,7 +107,7 @@ export function parseFeishuCliEvent(cfg: FeishuScope, key: Key, data: unknown): 
   return parseFeishuEvent(cfg, 'action', {
     app_id: appId, event_id: row.event_id, operator: { open_id: row.operator_id },
     context: { open_chat_id: row.chat_id, open_message_id: row.message_id },
-    action: { value: json(row.action_value) },
+    action: { value: json(row.action_value), input_value: row.input_value },
   });
 }
 
@@ -254,6 +254,7 @@ export class FeishuCliTransport implements FeishuTransport {
   private async replyMessage(root: string, type: string, content: unknown, idempotencyKey: string) {
     const result = await this.im(['+messages-reply', '--message-id', root, '--msg-type', type,
       '--content', '-', '--reply-in-thread', '--idempotency-key', idempotencyKey], JSON.stringify(content));
+    if (type === 'interactive' && validId(result.message_id, 'om_')) return { ...this.thread(result), message: result.message_id };
     return this.thread(result);
   }
 

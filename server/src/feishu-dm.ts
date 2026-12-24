@@ -337,9 +337,9 @@ export class FeishuDM {
           return { title: '暂不能新建会话', summary: '请在设备在线且项目可用时，从 /projects 重新选择。' };
         }
         try {
-          const made = choice.project.agent === 'hermes' && choice.localId
-            ? await this.hub.createSession(choice.project, { source: 'feishu', localId: choice.localId })
-            : await this.hub.createSession(choice.project);
+          const made = await this.hub.createSession(choice.project,
+            choice.project.agent === 'hermes' && choice.localId ? { source: 'feishu', localId: choice.localId }
+              : choice.project.agent === 'codex' ? { source: 'feishu' } : undefined);
           if (made.sessionId && await this.topics.open(made.sessionId, false)) {
             return { title: '会话已新建', summary: '会话卡将发送到这里。请在卡片的话题内发送第一条消息。' };
           }
