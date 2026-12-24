@@ -1,0 +1,305 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as wait } from 'node:timers/promises';
+import { CodexAppServerClient, CodexRpcError } from '../agent/src/codex-app-server.ts';
+import { CodexWriters } from '../agent/src/codex-writers.ts';
+import { CodexDesktopClient } from '../agent/src/codex-desktop.ts';
+import { OrcaWriterBusyError } from '../shared/types.ts';
+
+const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const one = { localId: uid(1), cwd: 'fixture', originator: 'agenthub' };
+const two = { ...one, localId: uid(2) };
+const activeWriter = (method: string) => new CodexRpcError(method, 'fixture thread already has an active writer');
+const closing = () => new CodexRpcError('thread/resume', 'thread fixture is closing; retry thread/resume after the thread is closed');
+type Params = Record<string, unknown>;
+
+class Client extends CodexAppServerClient {
+  online = true;
+  calls: Array<[string, Params]> = [];
+  handle: (method: string, params: Params) => unknown;
+
+  constructor(handle: Client['handle']) { super(); this.handle = handle; }
+  override get isReady() { return this.online; }
+  override async request<T>(method: string, params: Params = {}): Promise<T> {
+    this.calls.push([method, params]);
+    return await this.handle(method, params) as T;
+  }
+  complete(threadId: string, id: string, status = 'completed') {
+    this.emit('turn/completed', { threadId, turn: { id, status } });
+  }
+  closed(threadId: string) { this.emit('thread/closed', { threadId }); }
+  disconnect() { this.online = false; this.emit('disconnected'); }
+  methods() { return this.calls.map(([method]) => method); }
+}
+
+test('initial prompt owns its writer; early completion releases before a fast same-ID follow-up', async () => {
+  let starts = 0, resumes = 0;
+  const writers = new CodexWriters(async () => client, () => undefined);
+  const client = new Client((method, params) => {
+    switch (method) {
+      case 'thread/start': return { thread: { id: one.localId, cwd: one.cwd } };
+      case 'thread/resume':
+        if (++resumes === 1) throw closing();
+        return { thread: { id: one.localId } };
+      case 'turn/start': {
+        const id = uid(10 + ++starts);
+        client.complete(one.localId, uid(99));
+        if (starts === 1) client.complete(one.localId, id);
+        return { turn: { id } };
+      }
+      case 'thread/unsubscribe':
+        client.closed(one.localId); // The notification can precede the RPC reply.
+        return { status: 'unsubscribed' };
+      default: assert.fail(method);
+    }
+  });
+  let followup: Promise<void> | undefined;
+  await writers.create(one.cwd, 'initial fixture', thread => {
+    assert.equal(thread.id, one.localId);
+    followup = writers.send(one, 'follow-up fixture');
+  });
+  assert.ok(followup);
+  await followup;
+  assert.deepEqual(client.methods(), ['thread/start', 'turn/start', 'thread/unsubscribe', 'thread/resume', 'thread/resume', 'turn/start']);
+  assert.equal(writers.canCancel(one.localId), true);
+  client.complete(one.localId, uid(12), 'failed');
+  await wait();
+  await writers.send(one, 'third fixture');
+  assert.deepEqual(client.methods().slice(-3), ['thread/unsubscribe', 'thread/resume', 'turn/start']);
+  assert.deepEqual(client.calls[0][1].config, { thread_unload_delay_secs: 0 });
+  for (const [method, params] of client.calls.slice(1)) {
+    assert.equal(params.threadId, one.localId);
+    if (method === 'thread/resume') assert.deepEqual(params.config, { thread_unload_delay_secs: 0 });
+    if (method === 'thread/unsubscribe') assert.deepEqual(params, { threadId: one.localId });
+  }
+});
+
+test('empty first send retains the writer; cancel ack, stale and nonterminal events do not release', async () => {
+  const writers = new CodexWriters(async () => client, () => undefined);
+  const client = new Client((method, params) => {
+    if (method === 'thread/start') return { thread: { id: one.localId } };
+    if (method === 'turn/start') return { turn: { id: uid(11) } };
+    if (method === 'turn/interrupt') {
+      assert.deepEqual(params, { threadId: one.localId, turnId: uid(11) });
+      return {};
+    }
+    if (method === 'thread/unsubscribe') return { status: 'notSubscribed' };
+    assert.fail(method);
+  });
+  await writers.create(one.cwd, undefined, () => {});
+  client.complete(one.localId, uid(11));
+  await wait();
+  assert.deepEqual(client.methods(), ['thread/start']);
+  await writers.send(one, 'first fixture');
+  await writers.cancel(one);
+  client.complete(one.localId, uid(12), 'interrupted');
+  client.complete(one.localId, uid(11), 'inProgress');
+  await wait();
+  assert.deepEqual(client.methods(), ['thread/start', 'turn/start', 'turn/interrupt']);
+  assert.equal(writers.canCancel(one.localId), true);
+  client.complete(one.localId, uid(11), 'interrupted');
+  client.complete(one.localId, uid(11), 'interrupted');
+  await wait();
+  assert.equal(writers.canCancel(one.localId), false);
+  assert.equal(client.methods().filter(method => method === 'thread/unsubscribe').length, 1);
+  await assert.rejects(writers.cancel(one), /活动 turn/);
+});
+
+test('an explicit send during an active Codex turn can merge and shares one release', async () => {
+  const turn = uid(11);
+  const input: string[] = [];
+  const client = new Client((method, params) => {
+    if (method === 'thread/resume') return { thread: { id: params.threadId } };
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'turn/start') {
+      const [{ text }] = params.input as { text: string }[];
+      input.push(text);
+      if (input.length === 2) client.complete(one.localId, turn);
+      return { turn: { id: turn } };
+    }
+    assert.fail(method);
+  });
+  const writers = new CodexWriters(async () => client, () => undefined);
+  await writers.send(one, 'start fixture');
+  await writers.send(one, 'merge fixture');
+  await wait();
+  assert.deepEqual(input, ['start fixture', 'merge fixture']);
+  assert.deepEqual(client.methods(), ['thread/resume', 'turn/start', 'turn/start', 'thread/unsubscribe']);
+  assert.equal(writers.canCancel(one.localId), false);
+});
+
+test('a definite rejection releases only an idle resumed writer, not an active or unsent one', async () => {
+  const turn = uid(11);
+  const client = new Client((method, params) => {
+    if (method === 'thread/start') return { thread: { id: one.localId } };
+    if (method === 'thread/resume') return { thread: { id: params.threadId } };
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'turn/start') {
+      const [{ text }] = params.input as { text: string }[];
+      if (text === 'accepted fixture') return { turn: { id: turn } };
+      throw new CodexRpcError(method, 'explicit fixture rejection');
+    }
+    assert.fail(method);
+  });
+  const writers = new CodexWriters(async () => client, () => undefined);
+  await writers.create(one.cwd, undefined, () => {});
+  await assert.rejects(writers.send(one, 'empty fixture rejection'), /RPC/);
+  await wait();
+  assert.deepEqual(client.methods(), ['thread/start', 'turn/start']);
+  await writers.send(one, 'accepted fixture');
+  await assert.rejects(writers.send(one, 'active fixture rejection'), /RPC/);
+  assert.equal(writers.canCancel(one.localId), true);
+  await wait();
+  assert.deepEqual(client.methods(), ['thread/start', 'turn/start', 'turn/start', 'turn/start']);
+  await assert.rejects(writers.send(two, 'idle resumed fixture rejection'), /RPC/);
+  await wait();
+  assert.deepEqual(client.calls.filter(([method]) => method === 'thread/unsubscribe'), [['thread/unsubscribe', { threadId: two.localId }]]);
+  client.complete(one.localId, turn);
+  await wait();
+  assert.deepEqual(client.calls.filter(([method]) => method === 'thread/unsubscribe'), [
+    ['thread/unsubscribe', { threadId: two.localId }],
+    ['thread/unsubscribe', { threadId: one.localId }],
+  ]);
+});
+
+test('different threads are independent; disconnect and closed notifications invalidate only their client and thread', async () => {
+  let finishRelease!: (result: unknown) => void;
+  const release = new Promise<unknown>(resolve => { finishRelease = resolve; });
+  const handle = (method: string, params: Params) => {
+    if (method === 'thread/resume') return { thread: { id: params.threadId } };
+    if (method === 'turn/start') return { turn: { id: params.threadId === one.localId ? uid(11) : uid(12) } };
+    if (method === 'thread/unsubscribe') return release;
+    assert.fail(method);
+  };
+  const old = new Client(handle);
+  let current = old;
+  const writers = new CodexWriters(async () => current, () => undefined);
+  await writers.send(one, 'first fixture');
+  old.complete(one.localId, uid(11));
+  await writers.send(two, 'other fixture');
+  assert.deepEqual(old.methods(), ['thread/resume', 'turn/start', 'thread/unsubscribe', 'thread/resume', 'turn/start']);
+  assert.equal(writers.canCancel(two.localId), true);
+  old.closed(one.localId);
+  assert.equal(writers.canCancel(two.localId), true);
+  old.disconnect();
+  assert.equal(writers.canCancel(two.localId), false);
+  current = new Client(handle);
+  await writers.send(two, 'reconnected fixture');
+  old.complete(two.localId, uid(12));
+  old.closed(two.localId);
+  finishRelease({ status: 'notLoaded' });
+  await wait();
+  assert.equal(writers.canCancel(two.localId), true);
+  assert.deepEqual(current.methods(), ['thread/resume', 'turn/start']);
+});
+
+test('AgentHub falls back on pre-turn conflicts without probing; Orca needs Desktop confirmation', async () => {
+  const delivered: string[][] = [];
+  let err = activeWriter('thread/resume');
+  let bridge = true, failDesktop = false;
+  const client = new Client(method => { assert.equal(method, 'thread/resume'); throw err; });
+  const writers = new CodexWriters(async () => client, () => bridge ? { async hasLoadedThread() { return false; }, async sendMessage(id, text) {
+    delivered.push([id, text]);
+    if (failDesktop) throw new Error('desktop fixture timeout');
+  } } : undefined);
+
+  await writers.send(one, 'same original');
+  assert.deepEqual(delivered, [[one.localId, 'same original']]);
+  assert.equal(writers.canCancel(one.localId), false);
+  await writers.send({ ...two, originator: 'Codex Desktop' }, 'native desktop');
+  assert.deepEqual(client.methods(), ['thread/resume']);
+  await assert.rejects(writers.send({ ...one, originator: 'codex_exec' }, 'no fallback'), /占用/);
+  await assert.rejects(writers.send({ ...one, originator: 'orca_desktop' }, 'no fork'), /Orca.*未投递/);
+  bridge = false;
+  await assert.rejects(writers.send(one, 'no bridge'), /占用/);
+  bridge = true;
+  failDesktop = true;
+  await assert.rejects(writers.send(one, 'bridge timed out'), /fixture timeout/);
+  assert.deepEqual(delivered, [[one.localId, 'same original'], [two.localId, 'native desktop'], [one.localId, 'bridge timed out']]);
+  err = new CodexRpcError('thread/resume', 'fixture generic rejection');
+  await assert.rejects(writers.send(one, 'no generic fallback'), /RPC/);
+  assert.equal(delivered.length, 3);
+  assert.ok(client.calls.every(([method, p]) => method === 'thread/resume' && p.threadId === one.localId));
+});
+
+test('Orca handoff checks the exact local Desktop thread every time, never replays an uncertain send', async () => {
+  const session = { ...one, originator: 'orca_desktop' };
+  const client = new Client(method => { throw activeWriter(method); });
+  const desktop = new CodexDesktopClient('fixture');
+  let available = true;
+  const writers = new CodexWriters(async () => client, () => available ? desktop : undefined);
+  const thread = (type: string, id = one.localId, hostId = 'local') => ({ id, hostId, status: { type } });
+  let response: unknown, success = true, timeout = false;
+  const checks: string[] = [], sent: string[] = [];
+  desktop.request = async (method, raw, _timeout, beforeSend) => {
+    const params = raw as any;
+    assert.equal(method, 'tools/call');
+    assert.equal(params.threadId, one.localId);
+    if (params.tool === 'read_thread') {
+      checks.push(params.threadId);
+      assert.deepEqual(params.arguments, { threadId: one.localId, includeTurns: false });
+      if (response instanceof Error) throw response;
+      return { success, contentItems: [{ type: 'inputText', text: typeof response === 'string' ? response : JSON.stringify({ thread: response }) }] };
+    }
+    assert.equal(params.tool, 'send_message_to_thread');
+    assert.equal(params.arguments.threadId, one.localId);
+    beforeSend?.();
+    sent.push(params.arguments.prompt);
+    if (timeout) throw new Error('desktop timeout');
+    return { success: true };
+  };
+  for (response of [thread('notLoaded'), thread('systemError'), thread('idle', two.localId),
+    thread('idle', one.localId, 'remote'), {}, 'bad-json', new Error('read timeout')]) {
+    await assert.rejects(writers.send(session, 'unconfirmed'), OrcaWriterBusyError);
+  }
+  response = thread('idle');
+  success = false;
+  await assert.rejects(writers.send(session, 'unsuccessful read'), OrcaWriterBusyError);
+  success = true;
+  await writers.send(session, 'after takeover');
+  response = thread('active');
+  await writers.send(session, 'active followup');
+  await assert.rejects(writers.send(session, 'attachment', () => { throw new Error('generation changed'); }), /generation changed/);
+  timeout = true;
+  await assert.rejects(writers.send(session, 'once'), /desktop timeout/);
+  available = false;
+  await assert.rejects(writers.send(session, 'no desktop'), OrcaWriterBusyError);
+  assert.deepEqual(sent, ['after takeover', 'active followup', 'once']);
+  assert.equal(checks.length, 12);
+  assert.deepEqual(client.methods(), Array(13).fill('thread/resume'));
+  assert.equal(writers.canCancel(one.localId), false);
+});
+
+test('no send retry or desktop fallback after turn dispatch, malformed reply, or a resume timeout', async () => {
+  let resumeError: Error | undefined = new Error('resume fixture timeout');
+  let turnError: Error | undefined = activeWriter('turn/start');
+  let malformed = true;
+  const client = new Client((method, params) => {
+    if (method === 'thread/resume') {
+      if (resumeError) throw resumeError;
+      return { thread: { id: params.threadId } };
+    }
+    if (method === 'turn/start') {
+      if (turnError) throw turnError;
+      return { turn: { id: malformed ? 'malformed' : uid(11) } };
+    }
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    assert.fail(method);
+  });
+  const writers = new CodexWriters(async () => client, () => ({
+    async hasLoadedThread() { assert.fail('unexpected probe'); },
+    async sendMessage() { assert.fail('unexpected fallback'); },
+  }));
+  await assert.rejects(writers.send(one, 'resume timeout'), /fixture timeout/);
+  resumeError = undefined;
+  await assert.rejects(writers.send(one, 'post-dispatch conflict'), /占用/);
+  turnError = undefined;
+  await assert.rejects(writers.send(one, 'malformed response'), /turn id/);
+  await wait();
+  assert.deepEqual(client.methods(), ['thread/resume', 'thread/resume', 'turn/start', 'thread/unsubscribe', 'thread/resume', 'turn/start']);
+  malformed = false;
+  await writers.send(one, 'explicit follow-up');
+  client.complete(one.localId, uid(11));
+  await wait();
+  assert.deepEqual(client.methods().slice(-2), ['turn/start', 'thread/unsubscribe']);
+});

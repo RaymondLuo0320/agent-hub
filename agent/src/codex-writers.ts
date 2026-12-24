@@ -1,0 +1,223 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
+import { CodexRpcError, type CodexAppServerClient } from './codex-app-server.ts';
+import type { CodexDesktopClient } from './codex-desktop.ts';
+
+type Session = Pick<SessionMeta, 'localId' | 'cwd' | 'originator'>;
+type Desktop = Pick<CodexDesktopClient, 'sendMessage' | 'hasLoadedThread'>;
+type Submission = {
+  observedId?: string;
+  early: Set<string>;
+};
+type Writer = {
+  client: CodexAppServerClient;
+  fresh: boolean;
+  active: Set<string>;
+  pending?: Submission;
+  uncertain?: Submission;
+  releaseOnIdle?: boolean;
+  releaseQueued?: boolean;
+};
+
+export class CodexWriters {
+  private writers = new Map<string, Writer>();
+  private queue = new Map<string, Promise<void>>();
+  private watched = new WeakSet<CodexAppServerClient>();
+  private getClient: () => Promise<CodexAppServerClient>;
+  private getDesktop: () => Desktop | undefined;
+
+  constructor(
+    getClient: () => Promise<CodexAppServerClient>,
+    getDesktop: () => Desktop | undefined,
+  ) {
+    this.getClient = getClient;
+    this.getDesktop = getDesktop;
+  }
+
+  private serial<T>(threadId: string, operation: () => Promise<T>): Promise<T> {
+    const result = (this.queue.get(threadId) ?? Promise.resolve()).then(operation);
+    const tail = result.then(() => {}, () => {});
+    this.queue.set(threadId, tail);
+    void tail.then(() => { if (this.queue.get(threadId) === tail) this.queue.delete(threadId); });
+    return result;
+  }
+
+  private async client() {
+    const client = await this.getClient();
+    if (this.watched.has(client)) return client;
+    this.watched.add(client);
+    client.on('turn/started', ({ threadId, turn }: { threadId?: string; turn?: { id?: string } } = {}) => {
+      if (!threadId || !turn?.id) return;
+      const writer = this.writers.get(threadId);
+      if (!writer || writer.client !== client || writer.active.has(turn.id)) return;
+      if (writer.pending) writer.pending.observedId ??= turn.id;
+      else if (writer.uncertain) this.confirmTurn(threadId, writer, writer.uncertain, turn.id);
+    });
+    client.on('turn/completed', ({ threadId, turn }: { threadId?: string; turn?: { id?: string; status?: string } } = {}) => {
+      if (!threadId || !turn?.id || !['completed', 'interrupted', 'failed'].includes(turn.status ?? '')) return;
+      const writer = this.writers.get(threadId);
+      if (!writer || writer.client !== client) return;
+      // A second submission can return the ID of an already running turn.
+      writer.pending?.early.add(turn.id);
+      writer.uncertain?.early.add(turn.id);
+      if (writer.active.delete(turn.id)) {
+        writer.releaseOnIdle = true;
+        this.scheduleRelease(threadId, writer);
+      }
+    });
+    client.on('thread/closed', ({ threadId }: { threadId?: string } = {}) => {
+      if (threadId && this.writers.get(threadId)?.client === client) this.writers.delete(threadId);
+    });
+    client.once('disconnected', () => {
+      for (const [id, writer] of this.writers) if (writer.client === client) this.writers.delete(id);
+    });
+    return client;
+  }
+
+  private confirmTurn(threadId: string, writer: Writer, submission: Submission, id: string) {
+    writer.fresh = false;
+    writer.uncertain = undefined;
+    if (submission.early.has(id)) {
+      writer.active.delete(id);
+      writer.releaseOnIdle = true;
+      this.scheduleRelease(threadId, writer);
+    } else writer.active.add(id);
+  }
+
+  private canRelease(writer: Writer) {
+    return writer.releaseOnIdle && !writer.active.size && !writer.pending && !writer.uncertain;
+  }
+
+  private scheduleRelease(threadId: string, writer: Writer) {
+    if (!this.canRelease(writer) || writer.releaseQueued) return;
+    writer.releaseQueued = true;
+    void this.serial(threadId, async () => {
+      writer.releaseQueued = false;
+      if (this.canRelease(writer)) await this.release(threadId, writer);
+    }).catch(() => {
+      console.warn('[node] Codex writer release not confirmed');
+    });
+  }
+
+  private async release(threadId: string, writer: Writer) {
+    if (this.writers.get(threadId) !== writer) return;
+    try { await writer.client.threadUnsubscribe(threadId); }
+    finally { if (this.writers.get(threadId) === writer) this.writers.delete(threadId); }
+  }
+
+  private async resume(client: CodexAppServerClient, id: string, cwd: string) {
+    // Unsubscribe can acknowledge before Codex has unlocked the rollout.
+    // Retry only the explicit closing response, before any turn is sent.
+    for (let backoff = 25; ; backoff *= 2) {
+      try { return await client.threadResume(id, cwd); }
+      catch (err) {
+        if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'threadClosing') ||
+            !client.isReady || backoff > 800) throw err;
+        await delay(backoff);
+        if (!client.isReady) throw new Error('Codex app-server 已断开');
+      }
+    }
+  }
+
+  private async startTurn(threadId: string, writer: Writer, text: string) {
+    const submission: Submission = { early: new Set() };
+    writer.pending = submission;
+    try {
+      const id = await writer.client.turnStart(threadId, text);
+      if (this.writers.get(threadId) === writer) this.confirmTurn(threadId, writer, submission, id);
+    } catch (err) {
+      if (this.writers.get(threadId) === writer) {
+        if (err instanceof CodexRpcError && err.method === 'turn/start') {
+          if (err.kind === 'notLoaded') this.writers.delete(threadId);
+          else if (!writer.fresh) writer.releaseOnIdle = true;
+        } else {
+          // Never replay an uncertain submission. An explicit follow-up can
+          // still send, and a start notification can establish its turn ID.
+          writer.uncertain = submission;
+          if (submission.observedId) this.confirmTurn(threadId, writer, submission, submission.observedId);
+        }
+      }
+      throw err;
+    } finally {
+      writer.pending = undefined;
+      if (this.writers.get(threadId) === writer) this.scheduleRelease(threadId, writer);
+    }
+  }
+
+  async create(cwd: string, prompt: string | undefined, announce: (thread: { id: string; cwd: string }) => void) {
+    const client = await this.client();
+    const thread = await client.threadStart(cwd);
+    await this.serial(thread.id, async () => {
+      if (!client.isReady) throw new Error('Codex app-server 已断开');
+      const writer: Writer = { client, fresh: true, active: new Set() };
+      this.writers.set(thread.id, writer);
+      announce(thread);
+      if (prompt?.trim()) await this.startTurn(thread.id, writer, prompt);
+    });
+    return thread;
+  }
+
+  send(session: Session, text: string, beforeSend?: () => void) {
+    const { localId: id } = session;
+    return this.serial(id, async () => {
+      if (session.originator === 'Codex Desktop') {
+        const desktop = this.getDesktop();
+        if (!desktop) throw new Error('未发现 Codex 桌面端本机连接');
+        await desktop.sendMessage(id, text, beforeSend);
+        return;
+      }
+      let writer = this.writers.get(id);
+      if (writer && this.canRelease(writer)) {
+        // A send can already be queued when the terminal event arrives.
+        await this.release(id, writer);
+        writer = undefined;
+      }
+      if (!writer) {
+        const client = await this.client();
+        try { await this.resume(client, id, session.cwd); }
+        catch (err) {
+          if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'activeWriter')) throw err;
+          const fromOrca = session.originator === 'orca_desktop';
+          if (!fromOrca && session.originator !== 'agenthub') throw err;
+          const desktop = this.getDesktop();
+          // Desktop can resume the original rollout without changing its Orca header.
+          if (fromOrca && !await desktop?.hasLoadedThread(id)) throw new OrcaWriterBusyError();
+          if (!desktop) throw err;
+          await desktop.sendMessage(id, text, beforeSend);
+          return;
+        }
+        if (!client.isReady) throw new Error('Codex app-server 已断开');
+        writer = { client, fresh: false, active: new Set() };
+        this.writers.set(id, writer);
+      }
+      try { beforeSend?.(); }
+      catch (err) {
+        if (!writer.fresh) {
+          writer.releaseOnIdle = true;
+          this.scheduleRelease(id, writer);
+        }
+        throw err;
+      }
+      await this.startTurn(id, writer, text);
+    });
+  }
+
+  canCancel(threadId: string) {
+    return Boolean(this.writers.get(threadId)?.active.size);
+  }
+
+  cancel(session: Session) {
+    const { localId: id } = session;
+    const writer = this.writers.get(id);
+    const turn = writer && [...writer.active].at(-1);
+    return this.serial(id, async () => {
+      if (session.originator === 'Codex Desktop') {
+        throw new Error('桌面端正在管理此会话，请在 Codex 桌面端停止当前任务');
+      }
+      if (!writer || this.writers.get(id) !== writer || !turn || !writer.active.has(turn)) {
+        throw new Error('没有可由 AgentHub 停止的活动 turn');
+      }
+      await writer.client.turnInterrupt(id, turn);
+    });
+  }
+}

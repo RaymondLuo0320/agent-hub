@@ -1,0 +1,5 @@
+- insert:
+    - id: agenthub-dsh-connector
+      name: '@local/agenthub-dsh-connector'
+      config:
+        port: 18700

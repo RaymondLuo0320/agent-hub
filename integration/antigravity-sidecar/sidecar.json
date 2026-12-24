@@ -1,0 +1,9 @@
+{
+  "display_name": "Agent Hub: Antigravity Bridge",
+  "description": "Connect Antigravity App to local AgentHub Node over loopback IPC for targeted conversation delivery",
+  "command": "node",
+  "args": [
+    "bridge.mjs"
+  ],
+  "restart_policy": "on-failure"
+}

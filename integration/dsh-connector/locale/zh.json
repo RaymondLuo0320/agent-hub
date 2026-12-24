@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AgentHub 本机连接",
+    "description": "仅监听 127.0.0.1，把 AgentHub 的官方 /connect 请求转发给当前 DSH，并保存授权供本机采集端使用。",
+    "detail": "docs/DETAIL.md"
+  }
+}

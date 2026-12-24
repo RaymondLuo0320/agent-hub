@@ -1,0 +1,40 @@
+{
+  "name": "agenthub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "server",
+    "agent",
+    "web"
+  ],
+  "scripts": {
+    "build:skills": "node scripts/build-skills.mjs",
+    "test": "node --test tests/*.test.ts web/test/reconnect.test.mjs",
+    "dev:server": "node --experimental-strip-types server/src/index.ts",
+    "dev:agent": "node --experimental-strip-types agent/src/index.ts",
+    "dev:web": "node node_modules/vite/bin/vite.js web",
+    "build:node": "node scripts/build-node.mjs",
+    "build:web": "node node_modules/vite/bin/vite.js build web"
+  },
+  "dependencies": {
+    "@hpcc-js/wasm-zstd": "1.19.1",
+    "@larksuiteoapi/node-sdk": "^1.78.0",
+    "better-sqlite3": "^13.2.0",
+    "ws": "^8.23.2",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@electron/asar": "^4.3.4",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

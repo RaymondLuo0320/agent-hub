@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AgentHub local connector",
+    "description": "Listens only on 127.0.0.1 to forward AgentHub's official /connect exchange to this DSH and store authorization for the local collector.",
+    "detail": "docs/DETAIL.md"
+  }
+}
