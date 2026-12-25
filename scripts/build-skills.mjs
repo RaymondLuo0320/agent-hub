@@ -17,6 +17,7 @@ try {
   const setup = path.join(stage, 'agenthub-setup');
   copy('skills/agenthub-setup/SKILL.md', 'agenthub-setup/SKILL.md');
   copy('skills/agenthub-setup/INSTALL.md', 'agenthub-setup/INSTALL.md');
+  copy('docs/FEISHU-SHARED.md', 'agenthub-setup/FEISHU-SHARED.md');
   copy('docs/FEISHU.md', 'agenthub-setup/FEISHU.md');
   execFileSync(process.execPath, ['scripts/build-node.mjs', '--lite', '--out', setup], { cwd: root });
   const hub = path.join(setup, 'hub');

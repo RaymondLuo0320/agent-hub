@@ -1,3 +1,4 @@
+import { sharedReceiver } from './feishu-shared.ts';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,12 +34,12 @@ if (pagesUrl) {
 const hub = new Hub(db, server, peers, pages);
 let topics: FeishuTopics | undefined;
 function connectFeishu(cfg: FeishuScope, transport: FeishuTransport,
-  listen: (receive: (event: FeishuEvent) => void) => () => void | Promise<void>) {
+  listen: (receive: (event: FeishuEvent) => void, topics: FeishuTopics) => () => void | Promise<void>) {
   if (!server.listening) return;
   const sessionTopics = new FeishuTopics(db, hub, transport, cfg);
   const port = (server.address() as import('node:net').AddressInfo).port;
   const dm = new FeishuDM(db, hub, sessionTopics, transport, cfg, peers, hubAddresses(process.env, port).remote);
-  const stopFeishu = listen(event => { void dm.dispatch(event); });
+  const stopFeishu = listen(event => { void dm.dispatch(event); }, sessionTopics);
   topics = sessionTopics;
   const unobserve = hub.observeSessions(change => sessionTopics.observe(change));
   const worker = setInterval(() => { void sessionTopics.flush().catch(() => console.error('[feishu] topic worker failed')); }, 1000);
@@ -59,7 +60,9 @@ function connectFeishu(cfg: FeishuScope, transport: FeishuTransport,
 async function initFeishu() {
   const sdkConfig = configuredFeishu();
   if (sdkConfig) {
-    connectFeishu(sdkConfig, new FeishuConnector(sdkConfig), receive => startFeishu(sdkConfig, receive));
+    const transport = new FeishuConnector(sdkConfig);
+    connectFeishu(sdkConfig, transport, (receive, topics) => startFeishu(sdkConfig, receive, undefined,
+      sharedReceiver(sdkConfig, topics, hub, transport)));
     return;
   }
   const cli = localFeishuCli();

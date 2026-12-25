@@ -177,21 +177,29 @@ export function parseFeishuEvent(cfg: FeishuScope, type: FeishuEvent['kind'], da
 
 const sdkLogger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 
-export function feishuDispatcher(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void) {
+type SharedReceiver = (data: unknown) => Promise<boolean>;
+export function feishuDispatcher(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, shared?: SharedReceiver) {
   const dispatcher = new EventDispatcher({ logger: sdkLogger });
   const handle = (type: FeishuEvent['kind'], data: unknown) => {
     const event = parseFeishuEvent(cfg, type, data);
     if (!event) return;
+    // Rich posts must never turn a sharing command into a private Codex prompt.
+    if (shared && event.kind === 'text' && event.text.trimStart().startsWith('/共享')) return;
     try { onEvent(event); } catch { console.error('[feishu] failed to queue event'); }
   };
   return dispatcher.register({
-    'im.message.receive_v1': async data => { handle('text', data); },
+    'im.message.receive_v1': async data => {
+      try {
+        if (shared && await shared(data)) return;
+        handle('text', data);
+      } catch { console.error('[feishu] receive failed'); }
+    },
     'im.message.recalled_v1': async data => { handle('recall', data); },
     'card.action.trigger': async (data: unknown) => { handle('action', data); },
   });
 }
 
-export function startFeishu(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, onReady?: () => void) {
+export function startFeishu(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, onReady?: () => void, shared?: SharedReceiver) {
   const ws = new WSClient({
     appId: cfg.appId, appSecret: cfg.appSecret, domain: Domain.Feishu, logger: sdkLogger, autoReconnect: true,
     onReady: () => { console.log('[feishu] long connection ready'); onReady?.(); },
@@ -199,7 +207,7 @@ export function startFeishu(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => 
     onReconnecting: () => console.log('[feishu] long connection reconnecting'),
     onReconnected: () => console.log('[feishu] long connection reconnected'),
   });
-  void ws.start({ eventDispatcher: feishuDispatcher(cfg, onEvent) }).catch(() => console.error('[feishu] long connection failed to start'));
+  void ws.start({ eventDispatcher: feishuDispatcher(cfg, onEvent, shared) }).catch(() => console.error('[feishu] long connection failed to start'));
   return () => ws.close();
 }
 

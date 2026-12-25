@@ -183,6 +183,15 @@ export class FeishuTopics {
       .get(this.scope, this.chat, sessionId) as Topic | undefined;
   }
 
+  codexBinding(chat: string, root: string, thread: string) {
+    const row = this.db.db.prepare(`SELECT * FROM feishu_topics WHERE scope=? AND chat=? AND dm_chat=?
+      AND mode='active' AND root=? AND thread=?`).get(this.scope, this.chat, chat, root, thread) as Topic | undefined;
+    const session = row && this.db.getSession(row.session_id);
+    if (!row || !session || session.agent !== 'codex' || isReadOnlySession(session)) return;
+    return { session: session.id, identity: JSON.stringify([row.id, row.epoch, root, thread,
+      session.id, session.deviceId, session.localId, session.cwd, this.db.historyGeneration(session.id)]) };
+  }
+
   refreshDeviceCards(deviceId: string) {
     this.db.db.prepare(`UPDATE feishu_topics SET revision=revision+1
       WHERE scope=? AND chat=? AND mode='active'
