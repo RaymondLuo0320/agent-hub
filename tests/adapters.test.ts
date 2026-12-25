@@ -365,3 +365,23 @@ test('Codex recognizes a longer in-place rewrite and keeps its new generation af
   assert.deepEqual(restartedAgain.readNew(id, f.file, continued.revision).map(m => m.text), ['new tail after restart']);
   assert.equal(restartedAgain.readHistory(id, f.file, continued.generation!, {}).messages[1].text, 'much longer corrected answer');
 });
+
+test('unindexed Desktop rollout is recovered only for the creating Hub device', t => {
+  const { file, indexFile } = fixture(t, 'codex', []);
+  const root = path.dirname(file), directory = path.dirname(root);
+  fs.writeFileSync(indexFile, '');
+  fs.writeFileSync(file, lines([codex('session_meta', { id, cwd: 'fixture', originator: 'Codex Desktop' }),
+    cmsg('user', 'input_text', 'hello')]));
+  const open = (device: string) => {
+    const adapter = new CodexAdapter(root, indexFile);
+    adapter.loadCreated(directory, device);
+    return adapter;
+  };
+  const adapter = open('mine');
+  assert.equal(adapter.list().length, 0);
+  adapter.rememberCreated('mine', id);
+  assert.equal(adapter.list()[0].localId, id);
+  assert.equal(open('mine').list()[0].localId, id);
+  assert.equal(open('other').list().length, 0);
+  assert.equal(fs.readFileSync(indexFile, 'utf8'), '');
+});

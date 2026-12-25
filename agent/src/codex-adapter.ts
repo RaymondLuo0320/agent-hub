@@ -194,6 +194,32 @@ export class CodexAdapter extends FileAdapter {
     super(); this.root = root; this.indexFile = indexFile;
   }
 
+  // Some app-server builds write "Codex Desktop" rollouts without indexing
+  // them. Retain only IDs returned by thread/start on this paired device.
+  private created = new Set<string>();
+  private createdFile?: string;
+
+  loadCreated(directory: string, deviceId: string) {
+    this.createdFile = path.join(directory, 'codex-created.jsonl');
+    this.created.clear();
+    if (!fs.existsSync(this.createdFile)) return;
+    for (const line of fs.readFileSync(this.createdFile, 'utf8').split('\n')) {
+      if (!line) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row.deviceId === deviceId && typeof row.id === 'string') this.created.add(row.id);
+      } catch { /* Ignore incomplete entries. */ }
+    }
+  }
+
+  rememberCreated(deviceId: string, id: string) {
+    if (!this.createdFile || this.created.has(id)) return;
+    this.created.add(id);
+    try {
+      fs.appendFileSync(this.createdFile, JSON.stringify({ deviceId, id }) + '\n', { mode: 0o600 });
+    } catch { console.warn('[codex] could not persist new thread ID'); }
+  }
+
   list(collect?: (localId: string) => boolean): FileSession[] {
     const stat = fs.statSync(this.indexFile, { throwIfNoEntry: false });
     const stamp = stat && fingerprint(stat);
@@ -201,7 +227,11 @@ export class CodexAdapter extends FileAdapter {
       this.index = readCodexIndex(this.indexFile);
       this.indexStamp = stamp;
     }
-    const files = scanCodexSessions(this.root, this.index, this.origins);
+    const visible = new Map(this.index);
+    for (const id of this.created) {
+      if (!visible.has(id)) visible.set(id, { id, thread_name: '', updated_at: '' });
+    }
+    const files = scanCodexSessions(this.root, visible, this.origins);
     const nextFiles = new Map(files.map(f => [f.file, f.files ?? [f.file]]));
     this.rolloutFiles = nextFiles;
     this.forgetMissing(new Set(nextFiles.keys()), new Set([...nextFiles.values()].map(parts => parts[0])));

@@ -303,3 +303,24 @@ test('no send retry or desktop fallback after turn dispatch, malformed reply, or
   await wait();
   assert.deepEqual(client.methods().slice(-2), ['turn/start', 'thread/unsubscribe']);
 });
+
+test('Codex error notifications never disconnect other threads or expose error details', t => {
+  const client = new CodexAppServerClient();
+  const warn = t.mock.method(console, 'warn', () => {});
+  const completed: string[] = [];
+  client.on('turn/completed', p => completed.push(p.threadId));
+  const feed = (msg: unknown) => client['onData'](JSON.stringify(msg) + '\n');
+  const params = { threadId: 'a', error: { codexErrorInfo: 'usageLimitExceeded', message: 'private' }, willRetry: false };
+  feed({ method: 'error', params });
+  feed({ method: 'turn/completed', params: { threadId: 'a', turn: { status: 'failed' } } });
+  feed({ method: 'error', params: { willRetry: true } });
+  feed({ method: 'turn/completed', params: { threadId: 'b', turn: { status: 'completed' } } });
+  assert.deepEqual(completed, ['a', 'b']);
+  assert.deepEqual(warn.mock.calls.map(c => c.arguments), [
+    ['[codex-app-server] usage limit reached'], ['[codex-app-server] turn error'],
+  ]);
+  let reported: unknown;
+  client.on('codex/error', p => { reported = p; });
+  feed({ method: 'error', params });
+  assert.deepEqual(reported, params);
+});

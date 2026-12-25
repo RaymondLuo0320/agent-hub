@@ -110,6 +110,14 @@ export class CodexAppServerClient extends EventEmitter {
       this.emit('serverRequest', msg);
       return;
     }
+    // RPC notifications named "error" are turn-scoped. EventEmitter reserves
+    // that name and throws without a listener, disconnecting every session.
+    if (msg.method === 'error') {
+      const handled = this.emit('codex/error', msg.params);
+      if (!handled) console.warn(msg.params?.error?.codexErrorInfo === 'usageLimitExceeded'
+        ? '[codex-app-server] usage limit reached' : '[codex-app-server] turn error');
+      return;
+    }
     if (msg.method) this.emit(msg.method, msg.params);
   }
 

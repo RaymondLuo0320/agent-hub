@@ -82,6 +82,8 @@ export async function main(options: NodeOptions = {}) {
   const { config: cfg, hub, directory, paired } = await loadNode(options, adapterNames);
   if (paired || options.pairOnly) console.log(`${paired ? 'Paired' : 'Already paired'}: deviceId=${cfg.deviceId}`);
   if (options.pairOnly) return;
+  const codexAdapter = adapters.find((a): a is CodexAdapter => a instanceof CodexAdapter);
+  codexAdapter?.loadCreated(directory, cfg.deviceId);
   const peerFile = path.join(directory, 'peers.json');
   const peerVersion = () => fs.statSync(peerFile, { throwIfNoEntry: false })?.mtimeMs;
   let peerStamp: number | undefined;
@@ -454,6 +456,7 @@ export async function main(options: NodeOptions = {}) {
             }
             const createdVia = p.agent === 'codex' ? (p.group ?? 'codex-cli') : undefined;
             const announce = ({ id: localId, cwd }: { id: string; cwd: string }) => {
+              if (p.agent === 'codex') codexAdapter?.rememberCreated(cfg.deviceId, localId);
               const key = `${p.agent}:${localId}`;
               const existing = p.agent === 'dsh' && dshApiProxy ? knownSessions.get(key) : undefined;
               if (existing) {
