@@ -4,6 +4,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { codexCommand } from './codex-cli.ts';
 import { EventEmitter } from 'node:events';
+import { codexSettingValue, type CodexModel } from '../../shared/types.ts';
 
 function validCodexId(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
@@ -191,6 +192,18 @@ export class CodexAppServerClient extends EventEmitter {
     const thread = result?.thread;
     if (!validCodexId(thread?.id)) throw new Error('Codex 未返回有效 thread id');
     return { id: thread.id, cwd: thread.cwd ?? cwd };
+  }
+
+  async models(): Promise<CodexModel[]> {
+    const { data } = await this.request('model/list', { includeHidden: false, limit: 100 }, 10000);
+    if (!Array.isArray(data)) throw new Error('Codex 未返回模型目录');
+    return data.flatMap(entry => {
+      if (!codexSettingValue(entry?.model) || entry.hidden ||
+          !Array.isArray(entry.supportedReasoningEfforts)) return [];
+      const efforts = entry.supportedReasoningEfforts.map((item: any) => item?.reasoningEffort).filter(codexSettingValue);
+      if (!efforts.includes(entry.defaultReasoningEffort)) return [];
+      return [{ model: entry.model, efforts, defaultEffort: entry.defaultReasoningEffort }];
+    });
   }
 
   /** 向会话发送用户消息，开始一个 turn */

@@ -13,6 +13,15 @@ export class OrcaWriterBusyError extends Error {
 /** turn 的结果（与 phase 分离，参考 Orca 的 state/outcome 分离） */
 export type TurnOutcome = 'success' | 'failure' | 'cancellation' | 'unverifiable';
 export interface SessionTurnResult { seq: number; startSeq: number; outcome: TurnOutcome }
+export type CodexTurnSettings = { model: string; effort: string };
+export type CodexModel = { model: string; efforts: string[]; defaultEffort: string };
+export const codexSettingValue = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/.test(value);
+
+export class CodexSettingsRejected extends Error {
+  static readonly code = 'codexSettingsRejected';
+}
+
 export interface SessionControls { send: boolean; stop: boolean; model: boolean; create?: boolean }
 
 /** A live prompt, separate from public transcript rows. The provider RPC id stays on the Node. */

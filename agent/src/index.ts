@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
-import { envelope, OrcaWriterBusyError, publicMessage, type Envelope, type HelloPayload, type HistoryPage, type HistoryReadOptions,
+import { envelope, CodexSettingsRejected, codexSettingValue, OrcaWriterBusyError, publicMessage, type Envelope, type HelloPayload, type HistoryPage, type HistoryReadOptions,
   type NodeHermesCreatePayload, type NodeHermesCreateResult, type SessionMeta, type SessionMessage, type SessionTurnResult } from '../../shared/types.ts';
 import { DshAdapter } from './dsh-adapter.ts';
 import { CodexAdapter } from './codex-adapter.ts';
@@ -368,7 +368,19 @@ export async function main(options: NodeOptions = {}) {
             reply({});
             break;
           }
+          case 'session.codexModels': {
+            if (!hasCodex) throw new Error('此设备没有启用 Codex');
+            codexSettingsTarget(p.sessionId, p.generation);
+            reply({ models: await codexWriters.models() });
+            break;
+          }
+          case 'session.sendCodexConfigured':
           case 'session.send': {
+            const configured = msg.name === 'session.sendCodexConfigured';
+            if (configured && (p.agent !== 'codex' || p.source !== 'feishu' || typeof p.generation !== 'string' ||
+              !codexSettingValue(p.settings?.model) || !codexSettingValue(p.settings?.effort))) {
+              throw new CodexSettingsRejected('模型或推理强度设置无效。消息未发送。');
+            }
             if (p.agent === 'hermes') {
               if (!hermesWriters || p.source !== 'feishu' || typeof p.generation !== 'string' ||
                   !p.generation || typeof p.sessionId !== 'string') throw new Error('该 Hermes 会话只读，仅接受当前会话的飞书消息');
@@ -387,16 +399,27 @@ export async function main(options: NodeOptions = {}) {
                 (typeof generation !== 'string' || typeof p.sessionId !== 'string' || !isFeishuFileAgent(p.agent))) {
               throw new Error('无效的附件会话');
             }
-            const session = generation === undefined ? lookup(p.sessionId, p.agent) : feishuImportTarget(p.sessionId, p.agent, generation);
+            const current = () => configured
+              ? codexSettingsTarget(p.sessionId, generation)
+              : generation === undefined ? lookup(p.sessionId, p.agent) : feishuImportTarget(p.sessionId, p.agent, generation);
+            const session = current();
             if (typeof p.text !== 'string' || !p.text.trim()) throw new Error('消息不能为空');
             const beforeSend = generation === undefined ? undefined : () => {
-              if (feishuImportTarget(session.localId, session.agent, generation).cwd !== session.cwd) {
+              if (current().cwd !== session.cwd) {
                 throw new Error('会话项目目录已更改');
               }
             };
             if (session.agent === 'dsh') reply(await dsh().prompt(session.localId, p.text, beforeSend));
             else if (session.agent === 'codex') {
-              await codexWriters.send(session, p.text, beforeSend, p.source === 'feishu');
+              // A known Hub-created rollout may carry a Desktop header.
+              // Its configured turns use the normal app-server writer lock.
+              const target = configured && codexAdapter?.createdHere(session.localId)
+                ? { ...session, originator: 'agenthub' } : session;
+              if (configured && ['running', 'waiting_input'].includes(session.status)) {
+                throw new CodexSettingsRejected('请等当前 Codex 任务完成后再发送。');
+              }
+              const settings = configured ? { model: p.settings.model, effort: p.settings.effort } : undefined;
+              await codexWriters.send(target, p.text, beforeSend, p.source === 'feishu', settings);
               reply({ delivery: 'accepted' });
             } else if (session.agent === 'antigravity' && antigravityBridge) {
               await antigravityBridge.send(session, msg.id, p.text, beforeSend);
@@ -530,6 +553,7 @@ export async function main(options: NodeOptions = {}) {
         console.error('[node] command failed');
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(envelope('error', {
           for: msg.id, error: (err as Error).message, ...(err instanceof OrcaWriterBusyError && { code: OrcaWriterBusyError.code }),
+          ...(err instanceof CodexSettingsRejected && { code: CodexSettingsRejected.code }),
         }, 'error')));
       }
     });
@@ -578,6 +602,17 @@ export async function main(options: NodeOptions = {}) {
       catch { return undefined; }
     }
     return { owner, transcript };
+  }
+
+  function codexSettingsTarget(id: string, generation: string) {
+    const session = lookup(id, 'codex');
+    const key = `codex:${id}`;
+    if (!generation || !codexCliAvailable() ||
+        (session.originator === 'Codex Desktop' && !codexAdapter?.createdHere(id)) ||
+        generation !== (syncedFiles.get(key)?.generation ?? provisional.get(key))) {
+      throw new CodexSettingsRejected('此会话暂不支持通过飞书设置模型或推理强度。');
+    }
+    return session;
   }
 
   function feishuImportTarget(id: string, agent: string, generation: string, refresh = true) {
@@ -916,8 +951,8 @@ export async function main(options: NodeOptions = {}) {
         if (s.agent === 'codex') {
           if (codexWriters.prompts.list(s.localId).some(input => input.blocking)) s.status = 'waiting_input';
           s.controls = s.originator === 'Codex Desktop'
-            ? { send: desktop, stop: false, model: false }
-            : { send: cli, stop: codexWriters.canCancel(s.localId), model: false };
+            ? { send: desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId) }
+            : { send: cli, stop: codexWriters.canCancel(s.localId), model: cli };
           if (!s.controls.send) codexWriters.prompts.clearAsync(s.localId);
         } else if (s.agent === 'antigravity') {
           s.controls = antigravityControls(s.localId);

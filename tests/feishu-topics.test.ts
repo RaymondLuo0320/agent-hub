@@ -743,3 +743,84 @@ test('legacy queued result cards cannot publish previews displaced by history re
     });
   }
 });
+
+test('owner Codex settings button and commands apply only to the bound topic generation', async t => {
+  const db = new HubDB(':memory:');
+  t.after(() => db.db.close());
+  const id = 'device:codex';
+  const session: SessionMeta = { id, deviceId: 'device', agent: 'codex', localId: 'codex', title: 'Fixture',
+    cwd: '/fixture', status: 'idle', controls: { send: true, stop: false, model: true },
+    createdAt: time, updatedAt: time, lastSeq: 0 };
+  db.upsertSession(session, { generation: 'g1', baseline: true });
+  const sent: unknown[][] = [], posts: string[] = [];
+  const hub = { nodes: new Map(), async createSession() { assert.fail(); }, async stopSession() { assert.fail(); },
+    async codexModels() { return [{ model: 'fixture-model', efforts: ['low', 'high'], defaultEffort: 'low' }]; },
+    async sendToSession(...args: unknown[]) { sent.push(args); return 'accepted' as const; } };
+  const menus = new Map<string, { body: { elements: { text: { content: string }; behaviors?: { value: unknown }[] }[] } }>();
+  const api: FeishuTransport = {
+    async createRoot(card) {
+      assert.match(JSON.stringify(card), /模型与推理强度/);
+      return { root: 'om_root', chat, thread: 'omt_root' };
+    },
+    async reply(_root, text) { posts.push(text); },
+    async updateRoot() {},
+    async replyCard(root, card) {
+      assert.equal(root, 'om_root');
+      const message = 'om_menu_' + menus.size;
+      menus.set(message, card as (typeof menus extends Map<string, infer V> ? V : never));
+      return { thread: 'omt_root', message };
+    },
+  };
+  const topics = new FeishuTopics(db, hub, api, cfg);
+  const dm = new FeishuDM(db, hub, topics, api, cfg);
+  topics.setMode(id, 'active');
+  await topics.flush();
+  let done: Promise<void> | undefined;
+  const sdk = feishuDispatcher(cfg, event => { done = dm.dispatch(event); });
+  let seq = 0;
+  const receive = async (value: unknown) => {
+    done = undefined;
+    await sdk.invoke(value, { needCheck: false });
+    await done;
+    await topics.flush();
+  };
+  const say = (text: string, override = {}) => {
+    const event = textEvent();
+    Object.assign(event.event.message, { message_id: `om_${++seq}`, content: JSON.stringify({ text }), ...override });
+    return receive(event);
+  };
+  const click = (message: string, value: unknown, openId = cfg.owner) =>
+    receive({ schema: '2.0', header: { ...textEvent().header, event_id: 'evt_click_' + ++seq, event_type: 'card.action.trigger' },
+      event: { operator: { open_id: openId }, context: { open_chat_id: chat, open_message_id: message },
+        action: { value } } });
+  const choice = (menu: string, label: string) =>
+    menus.get(menu)!.body.elements.find(e => e.text.content === label)!.behaviors![0].value;
+  await click('om_root', { command: 'codexSettings' });
+  const model = choice('om_menu_0', 'fixture-model');
+  await click('om_menu_0', model, 'ou_other');
+  await click('om_wrong', model);
+  assert.equal(menus.size, 1);
+  await click('om_menu_0', model);
+  assert.equal(menus.size, 2);
+  await click('om_menu_1', choice('om_menu_1', 'low'));
+  await say('via menu');
+  assert.deepEqual(sent.pop(), [id, 'via menu', 'feishu', 'g1', undefined, { model: 'fixture-model', effort: 'low' }]);
+  await say('/模型 默认');
+  await say('/模型 fixture-model high', { root_id: 'om_other', thread_id: 'omt_other' });
+  await say('unconfigured');
+  assert.deepEqual(sent.pop(), [id, 'unconfigured', 'feishu']);
+  await say('/模型 fixture-model off');
+  assert.ok(posts.some(text => text.includes('支持以下强度')));
+  assert.deepEqual(sent, []);
+  await say('/模型 fixture-model');
+  await say('/强度 high');
+  await say('configured');
+  assert.deepEqual(sent.pop(), [id, 'configured', 'feishu', 'g1', undefined, { model: 'fixture-model', effort: 'high' }]);
+  db.upsertSession(session, { generation: 'g2', baseline: true });
+  await say('stale');
+  assert.deepEqual(sent, []);
+  assert.ok(posts.some(text => text.includes('会话已变化')));
+  await say('/模型 默认');
+  await say('ordinary');
+  assert.deepEqual(sent.pop(), [id, 'ordinary', 'feishu']);
+});

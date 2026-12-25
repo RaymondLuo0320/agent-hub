@@ -324,3 +324,24 @@ test('Codex error notifications never disconnect other threads or expose error d
   feed({ method: 'error', params });
   assert.deepEqual(reported, params);
 });
+
+test('Codex catalog validates model choices and app-server receives selected model and effort', async () => {
+  const client = new Client(method => {
+    if (method === 'model/list') return { data: [
+      { model: 'fixture-model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high' },
+      { model: 'hidden-model', hidden: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }], defaultReasoningEffort: 'low' },
+    ] };
+    if (method === 'thread/resume') return { thread: { id: one.localId } };
+    if (method === 'turn/start') return { turn: { id: uid(11) } };
+    assert.fail(method);
+  });
+  const writers = new CodexWriters(async () => client, () => undefined);
+  assert.deepEqual(await writers.models(), [{ model: 'fixture-model', efforts: ['high'], defaultEffort: 'high' }]);
+  const settings = { model: 'fixture-model', effort: 'high' };
+  await assert.rejects(writers.send({ ...one, originator: 'Codex Desktop' }, 'test', undefined, true, settings), /桌面端/);
+  await writers.send(one, 'test', undefined, true, settings);
+  await assert.rejects(writers.send(one, 'no merge', undefined, true, settings), /当前 Codex 任务/);
+  assert.deepEqual(client.calls.filter(([method]) => method === 'turn/start'), [['turn/start', {
+    threadId: one.localId, input: [{ type: 'text', text: 'test' }], ...settings,
+  }]]);
+});

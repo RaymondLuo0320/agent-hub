@@ -212,6 +212,10 @@ export class CodexAdapter extends FileAdapter {
     }
   }
 
+  createdHere(id: string) {
+    return this.created.has(id);
+  }
+
   rememberCreated(deviceId: string, id: string) {
     if (!this.createdFile || this.created.has(id)) return;
     this.created.add(id);

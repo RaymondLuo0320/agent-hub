@@ -6,7 +6,7 @@ import type { Server } from 'node:http';
 import { HubDB, publicMessage } from './db.ts';
 import { allowedHost } from './http.ts';
 import { cachedHistory, recentLimit, recentTurns, validHistoryOptions, type HubHistoryPage } from './history.ts';
-import { envelope, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
+import { envelope, CodexSettingsRejected, codexSettingValue, type CodexModel, type CodexTurnSettings, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
   type NodeClaudeFinishedPayload, type NodeHermesFinishedPayload, type SessionMessage, type SessionMeta, type SessionStatus,
   type SessionTurnResult, type PeerBinding, type SessionInput } from '../../shared/types.ts';
 import { exportBasename, FEISHU_CHUNK_BYTES } from '../../shared/feishu-export.ts';
@@ -662,11 +662,35 @@ export class Hub {
     const pending = this.pendingRpc.get(payload?.for);
     if (!pending || pending.ws !== this.nodes.get(deviceId)?.ws) return;
     if (msg.name === 'error' && payload.code === OrcaWriterBusyError.code) pending.reject(new OrcaWriterBusyError());
+    else if (msg.name === 'error' && payload.code === CodexSettingsRejected.code) {
+      pending.reject(new CodexSettingsRejected(String(payload.error ?? '设备拒绝模型设置').slice(0, 180)));
+    }
     else if (msg.name !== 'ack' || payload.ok !== true) pending.reject(new Error(String(payload.error ?? '设备拒绝请求').slice(0, 400)));
     else pending.resolve(payload.result);
   }
 
-  async sendToSession(sessionId: string, text: string, source: string, generation?: string, exportId?: string): Promise<'accepted'|'queued'> {
+  private codexSettingsTarget(session: SessionMeta, generation?: string) {
+    if (session.agent !== 'codex' || !session.controls?.model) {
+      throw new NodeCommandNotDispatchedError('此会话不支持飞书模型设置，请在 Codex 桌面端调整。');
+    }
+    const live = this.nodes.get(session.deviceId)?.live.get(session.id);
+    if (!generation || generation !== this.db.historyGeneration(session.id) || live?.generation !== generation) {
+      throw new NodeCommandNotDispatchedError('设备离线或会话已变化，请重新打开会话。');
+    }
+  }
+
+  async codexModels(sessionId: string, generation: string): Promise<CodexModel[]> {
+    const session = this.db.getSession(sessionId);
+    if (!session) throw new NodeCommandNotDispatchedError('找不到会话');
+    this.codexSettingsTarget(session, generation);
+    const result = await this.callNode(session.deviceId, 'session.codexModels', { sessionId: session.localId, generation });
+    return Array.isArray(result?.models) ? result.models.filter((model: CodexModel) =>
+      codexSettingValue(model?.model) && codexSettingValue(model.defaultEffort) && Array.isArray(model.efforts) &&
+      model.efforts.every(codexSettingValue) && model.efforts.includes(model.defaultEffort)) : [];
+  }
+
+  async sendToSession(sessionId: string, text: string, source: string, generation?: string, exportId?: string,
+    settings?: CodexTurnSettings): Promise<'accepted'|'queued'> {
     if (typeof sessionId !== 'string' || typeof text !== 'string' || !text.trim() || text.length > 100000) {
       throw new NodeCommandNotDispatchedError('无效的会话或消息');
     }
@@ -678,7 +702,12 @@ export class Hub {
     if (isHistoryOnlyAgent(session.agent) && !(source === 'feishu' && isFeishuTextSession(session))) {
       throw new NodeCommandNotDispatchedError('该会话只读');
     }
-    if (session.controls?.send === false) throw new NodeCommandNotDispatchedError('该会话的续聊控制未配置');
+    if (settings) {
+      if (source !== 'feishu' || !codexSettingValue(settings.model) || !codexSettingValue(settings.effort)) {
+        throw new NodeCommandNotDispatchedError('无效的 Codex 模型设置');
+      }
+      this.codexSettingsTarget(session, generation);
+    } else if (session.controls?.send === false) throw new NodeCommandNotDispatchedError('该会话的续聊控制未配置');
     let hermesLive: LiveCursor | undefined;
     if (session.agent === 'hermes') {
       hermesLive = this.nodes.get(session.deviceId)?.live.get(sessionId);
@@ -686,11 +715,11 @@ export class Hub {
         throw new NodeCommandNotDispatchedError('设备尚未确认可续聊的 Hermes 会话，请使用 /recent 重新选择。');
       }
       delete hermesLive.hermesExportId;
-    } else if (generation !== undefined) this.requireFeishuImportSession(session, generation);
+    } else if (generation !== undefined && !settings) this.requireFeishuImportSession(session, generation);
     try {
-      const result = await this.callNode(session.deviceId, 'session.send', {
+      const result = await this.callNode(session.deviceId, settings ? 'session.sendCodexConfigured' : 'session.send', {
         sessionId: session.localId, agent: session.agent, text, source, ...(generation !== undefined && { generation }),
-        ...(exportId !== undefined && { exportId }),
+        ...(exportId !== undefined && { exportId }), ...(settings && { settings }),
       });
       if (session.agent === 'hermes' && result?.delivery !== 'accepted') throw new Error('设备未确认投递状态，结果未知');
       if (result?.delivery !== 'accepted' && result?.delivery !== 'queued') throw new Error('设备未确认投递状态，结果未知');

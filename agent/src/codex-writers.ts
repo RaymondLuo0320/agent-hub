@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
+import { CodexSettingsRejected, type CodexTurnSettings, OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
 import { CodexRpcError, type CodexAppServerClient } from './codex-app-server.ts';
 import type { CodexDesktopClient } from './codex-desktop.ts';
 import { CodexPrompts } from './codex-prompts.ts';
@@ -122,11 +122,11 @@ export class CodexWriters {
     }
   }
 
-  private async startTurn(threadId: string, writer: Writer, text: string) {
+  private async startTurn(threadId: string, writer: Writer, text: string, settings?: CodexTurnSettings) {
     const submission: Submission = { early: new Set() };
     writer.pending = submission;
     try {
-      const id = await writer.client.turnStart(threadId, text);
+      const id = await writer.client.turnStart(threadId, text, settings);
       if (this.writers.get(threadId) === writer) this.confirmTurn(threadId, writer, submission, id);
     } catch (err) {
       if (this.writers.get(threadId) === writer) {
@@ -160,10 +160,15 @@ export class CodexWriters {
     return thread;
   }
 
-  send(session: Session, text: string, beforeSend?: () => void, interactive = false) {
+  async models() {
+    return (await this.client()).models();
+  }
+
+  send(session: Session, text: string, beforeSend?: () => void, interactive = false, settings?: CodexTurnSettings) {
     const { localId: id } = session;
     return this.serial(id, async () => {
       if (session.originator === 'Codex Desktop') {
+        if (settings) throw new CodexSettingsRejected('请在桌面端为此会话设置模型与推理强度。消息未发送。');
         const desktop = this.getDesktop();
         if (!desktop) throw new Error('未发现 Codex 桌面端本机连接');
         await desktop.sendMessage(id, text, beforeSend);
@@ -180,6 +185,7 @@ export class CodexWriters {
         try { await this.resume(client, id, session.cwd, interactive); }
         catch (err) {
           if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'activeWriter')) throw err;
+          if (settings) throw new CodexSettingsRejected('此会话正由其他 Codex 客户端使用。消息未发送。');
           const fromOrca = session.originator === 'orca_desktop';
           if (!fromOrca && session.originator !== 'agenthub') throw err;
           const desktop = this.getDesktop();
@@ -193,7 +199,12 @@ export class CodexWriters {
         writer = { client, fresh: false, active: new Set() };
         this.writers.set(id, writer);
       }
-      try { beforeSend?.(); }
+      try {
+        if (settings && (writer.active.size || writer.uncertain)) {
+          throw new CodexSettingsRejected('请等当前 Codex 任务完成后再发送。');
+        }
+        beforeSend?.();
+      }
       catch (err) {
         if (!writer.fresh) {
           writer.releaseOnIdle = true;
@@ -201,7 +212,7 @@ export class CodexWriters {
         }
         throw err;
       }
-      await this.startTurn(id, writer, text);
+      await this.startTurn(id, writer, text, settings);
     });
   }
 
