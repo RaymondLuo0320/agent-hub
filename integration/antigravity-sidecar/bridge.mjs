@@ -48,6 +48,10 @@ function resolveAgentApi() {
   return undefined;
 }
 
+export function sendMessageArgs(prefix, conversationId, text) {
+  return [...prefix, 'send-message', '--as-user', conversationId, text];
+}
+
 export function receiptState(stdout, conversationId) {
   try {
     const parsed = JSON.parse(stdout.trim());
@@ -68,7 +72,7 @@ async function deliver({ requestId, conversationId, text }) {
     return { requestId, state: 'not_started', error: 'Sidecar 环境中未找到 agentapi' };
   }
   try {
-    const { stdout } = await invoke(resolved.command, [...resolved.prefix, 'send-message', conversationId, text], {
+    const { stdout } = await invoke(resolved.command, sendMessageArgs(resolved.prefix, conversationId, text), {
       shell: false,
       windowsHide: true,
       timeout: 30_000,

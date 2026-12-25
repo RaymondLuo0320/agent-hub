@@ -15,7 +15,7 @@ import {
   parseWorkspaceUris,
 } from '../agent/src/antigravity-adapter.ts';
 import { AntigravityBridgeServer } from '../agent/src/antigravity-bridge.ts';
-import { receiptState } from '../integration/antigravity-sidecar/bridge.mjs';
+import { receiptState, sendMessageArgs } from '../integration/antigravity-sidecar/bridge.mjs';
 
 test('extracts desktop USER_REQUEST and agentapi SYSTEM_MESSAGE while ignoring task notifications', () => {
   assert.equal(
@@ -160,6 +160,8 @@ test('AntigravityBridgeServer delivers native UUID over local IPC and rejects of
   await server.start();
   try {
     const nativeId = '11111111-2222-4333-8444-555555555555';
+    assert.deepEqual(sendMessageArgs(['agentapi'], nativeId, 'hello'), ['agentapi', 'send-message', '--as-user', nativeId, 'hello']);
+    assert.deepEqual(sendMessageArgs([], nativeId, 'hello'), ['send-message', '--as-user', nativeId, 'hello']);
     // Offline refusal
     await assert.rejects(() => server.send({ localId: `app:${nativeId}` }, 'req-1', 'hi'), /未在线/);
     // IDE read-only refusal
