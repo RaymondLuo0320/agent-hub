@@ -108,9 +108,9 @@ export class FeishuRecall {
   consumePrompt(topic: string, epoch: number, target: string, seq: number, direct: string, delegated: string | null, now: number) {
     // Identical sends share a digest. Only claim the oldest eligible send for this append.
     return this.db.prepare(`UPDATE feishu_inbound_recall SET prompt_digest=NULL,prompt_base_seq=NULL WHERE id=(
-      SELECT id FROM feishu_inbound_recall WHERE scope=? AND topic=? AND epoch=? AND target=? AND seen_at>=?
+      SELECT id FROM feishu_inbound_recall WHERE scope=? AND topic=? AND epoch=? AND target IN (?,?) AND seen_at>=?
         AND prompt_base_seq<? AND prompt_digest IN (?,?) ORDER BY id LIMIT 1
-    )`).run(this.scope, topic, epoch, target, now - feishuEventRetention, seq, direct, delegated).changes > 0;
+    )`).run(this.scope, topic, epoch, target, 'handoff:' + target, now - feishuEventRetention, seq, direct, delegated).changes > 0;
   }
 
   settle(id: number, state: 'accepted' | 'unknown') {

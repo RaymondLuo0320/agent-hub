@@ -1,8 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { CodexSettingsRejected, type CodexTurnSettings, OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
+import { CodexHandoffRejected, CodexSettingsRejected, type CodexTurnSettings, OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
 import { CodexRpcError, type CodexAppServerClient } from './codex-app-server.ts';
 import type { CodexDesktopClient } from './codex-desktop.ts';
 import { CodexPrompts } from './codex-prompts.ts';
+import { codexWriterStatus } from './codex-writer-status.ts';
 
 type Session = Pick<SessionMeta, 'localId' | 'cwd' | 'originator'>;
 type Desktop = Pick<CodexDesktopClient, 'sendMessage' | 'hasLoadedThread'>;
@@ -27,13 +28,16 @@ export class CodexWriters {
   private watched = new WeakSet<CodexAppServerClient>();
   private getClient: () => Promise<CodexAppServerClient>;
   private getDesktop: () => Desktop | undefined;
+  private writerStatus: typeof codexWriterStatus;
 
   constructor(
     getClient: () => Promise<CodexAppServerClient>,
     getDesktop: () => Desktop | undefined,
+    writerStatus = codexWriterStatus,
   ) {
     this.getClient = getClient;
     this.getDesktop = getDesktop;
+    this.writerStatus = writerStatus;
   }
 
   private serial<T>(threadId: string, operation: () => Promise<T>): Promise<T> {
@@ -164,10 +168,17 @@ export class CodexWriters {
     return (await this.client()).models();
   }
 
-  send(session: Session, text: string, beforeSend?: () => void, interactive = false, settings?: CodexTurnSettings) {
+  checkHandoff(threadId: string) {
+    const state = this.writerStatus(threadId);
+    if (state === 'busy') throw new CodexHandoffRejected('原会话仍被占用。请等任务结束并释放桌面端会话后再试。');
+    if (state !== 'free') throw new CodexHandoffRejected('无法确认原会话已释放，暂不能交接。');
+  }
+
+  send(session: Session, text: string, beforeSend?: () => void, interactive = false,
+    settings?: CodexTurnSettings, handoff = false) {
     const { localId: id } = session;
     return this.serial(id, async () => {
-      if (session.originator === 'Codex Desktop') {
+      if (session.originator === 'Codex Desktop' && !handoff) {
         if (settings) throw new CodexSettingsRejected('请在桌面端为此会话设置模型与推理强度。消息未发送。');
         const desktop = this.getDesktop();
         if (!desktop) throw new Error('未发现 Codex 桌面端本机连接');
@@ -180,11 +191,14 @@ export class CodexWriters {
         await this.release(id, writer);
         writer = undefined;
       }
+      if (handoff && writer) throw new CodexHandoffRejected('原会话正在处理上一条消息。请等任务结束后再发送。');
       if (!writer) {
+        if (handoff) this.checkHandoff(id);
         const client = await this.client();
         try { await this.resume(client, id, session.cwd, interactive); }
         catch (err) {
           if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'activeWriter')) throw err;
+          if (handoff) throw new CodexHandoffRejected('原会话刚被其他 Codex 客户端打开。请释放后再发送。');
           if (settings) throw new CodexSettingsRejected('此会话正由其他 Codex 客户端使用。消息未发送。');
           const fromOrca = session.originator === 'orca_desktop';
           if (!fromOrca && session.originator !== 'agenthub') throw err;

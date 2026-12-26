@@ -9,7 +9,7 @@ import { HubDB } from '../server/src/db.ts';
 import { configuredFeishu, feishuDispatcher, FeishuConnector, sessionResultCard, type FeishuConfig, type FeishuEvent, type FeishuTransport } from '../server/src/feishu.ts';
 import { FeishuDM } from '../server/src/feishu-dm.ts';
 import { FeishuTopics } from '../server/src/feishu-topics.ts';
-import type { SessionMessage, SessionMeta } from '../shared/types.ts';
+import { CodexHandoffRejected, type SessionMessage, type SessionMeta } from '../shared/types.ts';
 
 const cfg: FeishuConfig = {
   appId: 'cli_fixture', appSecret: 'fixture_secret', owner: 'ou_owner', tenant: 'tenant_fixture',
@@ -823,4 +823,80 @@ test('owner Codex settings button and commands apply only to the bound topic gen
   await say('/模型 默认');
   await say('ordinary');
   assert.deepEqual(sent.pop(), [id, 'ordinary', 'feishu']);
+});
+
+test('owner opts into Desktop handoff on the original card and messages keep the same session generation', async t => {
+  const db = new HubDB(':memory:');
+  t.after(() => db.db.close());
+  const id = 'device:desktop';
+  const session: SessionMeta = { id, deviceId: 'device', agent: 'codex', localId: 'desktop', title: 'Desktop',
+    originator: 'Codex Desktop', cwd: '/fixture', status: 'idle',
+    controls: { send: true, stop: false, model: false, codexHandoff: true }, createdAt: time, updatedAt: time, lastSeq: 0 };
+  db.upsertSession(session, { generation: 'g1', baseline: true });
+  const sent: unknown[][] = [], posts: string[] = [], checks: unknown[][] = [];
+  let busy = true;
+  const hub = { nodes: new Map(), async createSession() { assert.fail('must resume the original thread'); },
+    async stopSession() { assert.fail('must not interrupt other clients'); },
+    async checkCodexHandoff(...args: unknown[]) {
+      checks.push(args);
+      if (busy) throw new CodexHandoffRejected('原会话仍被占用');
+    },
+    async sendViaCodexHandoff(...args: unknown[]) {
+      if (args[1] !== db.historyGeneration(id)) throw new CodexHandoffRejected('会话已变化');
+      sent.push(['handoff', ...args]);
+      return 'accepted' as const;
+    },
+    async sendToSession(...args: unknown[]) { sent.push(['bridge', ...args]); return 'accepted' as const; } };
+  const api: FeishuTransport = {
+    async createRoot(card) {
+      assert.match(JSON.stringify(card), /接续原会话/);
+      return { root: 'om_root', chat, thread: 'omt_root' };
+    },
+    async reply(_root, text) { posts.push(text); },
+    async updateRoot() {},
+  };
+  const topics = new FeishuTopics(db, hub, api, cfg);
+  const dm = new FeishuDM(db, hub, topics, api, cfg);
+  topics.setMode(id, 'active');
+  await topics.flush();
+  let done: Promise<void> | undefined;
+  const sdk = feishuDispatcher(cfg, event => { done = dm.dispatch(event); });
+  let seq = 0;
+  const receive = async (value: unknown) => {
+    done = undefined;
+    await sdk.invoke(value, { needCheck: false });
+    await done;
+    await topics.flush();
+  };
+  const say = (text: string, root = 'om_root') => {
+    const input = textEvent();
+    Object.assign(input.event.message, { message_id: 'om_' + ++seq, root_id: root, content: JSON.stringify({ text }) });
+    return receive(input);
+  };
+  const click = (root = 'om_root', owner = cfg.owner) =>
+    receive({ schema: '2.0', header: { ...textEvent().header, event_id: 'evt_' + ++seq, event_type: 'card.action.trigger' },
+      event: { operator: { open_id: owner }, context: { open_chat_id: chat, open_message_id: root },
+        action: { value: { command: 'codexHandoff' } } } });
+  await click('om_other');
+  await click('om_root', 'ou_other');
+  assert.equal(checks.length, 0);
+  await click();
+  assert.match(posts.at(-1)!, /仍被占用/);
+  assert.deepEqual(sent, []);
+  busy = false;
+  await click();
+  assert.match(posts.at(-1)!, /可以尝试接续/);
+  assert.deepEqual(checks, [[id, 'g1'], [id, 'g1']]);
+  await say('continue');
+  assert.deepEqual(sent.pop(), ['handoff', id, 'g1', 'continue', undefined]);
+  db.upsertSession(session, { generation: 'g2', baseline: true });
+  await say('stale target');
+  assert.match(posts.at(-1)!, /消息未发送/);
+  assert.deepEqual(sent, []);
+  await say('/接续原会话');
+  await say('same thread');
+  assert.deepEqual(sent.pop(), ['handoff', id, 'g2', 'same thread', undefined]);
+  await say('/返回桌面');
+  await say('normal route');
+  assert.deepEqual(sent.pop(), ['bridge', id, 'normal route', 'feishu']);
 });

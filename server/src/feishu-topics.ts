@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { exportBasename } from '../../shared/feishu-export.ts';
-import { CodexSettingsRejected, codexSettingValue, type CodexTurnSettings, OrcaWriterBusyError, publicMessage, type SessionMessage, type SessionMeta } from '../../shared/types.ts';
+import { CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, type CodexTurnSettings, OrcaWriterBusyError, publicMessage, type SessionMessage, type SessionMeta } from '../../shared/types.ts';
 import type { HubDB } from './db.ts';
 import { FeishuLegacyFrameError, NodeCommandNotDispatchedError, type Hub, type SessionChange } from './hub.ts';
 import { button, card, field, sessionResultCard, sessionTopicCard, type FeishuScope, type FeishuEvent, type FeishuTransport } from './feishu.ts';
@@ -81,7 +81,7 @@ export class FeishuTopics {
   private db: HubDB;
   private hub: Pick<Hub, 'sendToSession' | 'stopSession'> &
     Partial<Pick<Hub, 'readFeishuExport' | 'streamFeishuExport' | 'writeFeishuImport' | 'writeFeishuImportStream' |
-      'hermesFeishuExportId' | 'codexModels' | 'watchTopic' | 'trimHistory' | 'readHistory' | 'answerInput'>>;
+      'hermesFeishuExportId' | 'codexModels' | 'checkCodexHandoff' | 'sendViaCodexHandoff' | 'watchTopic' | 'trimHistory' | 'readHistory' | 'answerInput'>>;
   private inputs: FeishuInputs;
   private transport: FeishuTransport;
   private feedback: FeishuFeedback;
@@ -126,6 +126,10 @@ export class FeishuTopics {
         preview TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '', live_status TEXT,
         preview_seq INTEGER, preview_digest TEXT, last_result_seq INTEGER NOT NULL DEFAULT 0,
         UNIQUE(scope, chat, session_id), UNIQUE(scope, chat, root), UNIQUE(scope, chat, thread)
+      );
+      CREATE TABLE IF NOT EXISTS feishu_codex_handoffs (
+        topic_id TEXT PRIMARY KEY REFERENCES feishu_topics(id) ON DELETE CASCADE,
+        epoch INTEGER NOT NULL, generation TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS feishu_codex_settings (
         topic_id TEXT PRIMARY KEY REFERENCES feishu_topics(id) ON DELETE CASCADE,
@@ -240,7 +244,10 @@ export class FeishuTopics {
           receipt='', live_status=NULL, revision=revision+1
           WHERE scope=? AND chat=? AND session_id=? AND mode<>?`).run(mode, this.scope, this.chat, sessionId, mode);
         const row = this.find(sessionId);
-        if (row) this.db.db.prepare('DELETE FROM feishu_codex_settings WHERE topic_id=?').run(row.id);
+        if (row) {
+          this.db.db.prepare('DELETE FROM feishu_codex_settings WHERE topic_id=?').run(row.id);
+          this.db.db.prepare('DELETE FROM feishu_codex_handoffs WHERE topic_id=?').run(row.id);
+        }
         return row && this.db.db.prepare('DELETE FROM feishu_posts WHERE topic_id=?').run(row.id).changes;
       })();
       const row = this.find(sessionId);
@@ -938,6 +945,10 @@ export class FeishuTopics {
     }
     const session = this.db.getSession(row.session_id);
     const generation = this.db.historyGeneration(row.session_id);
+    if (session && item.target === 'handoff:' + this.recallTarget(session, generation)) {
+      finish('已收到飞书撤回。交接模式不会为撤回自动启动任务，请在原会话确认。');
+      return;
+    }
     if (!session || isReadOnlySession(session) || item.target !== this.recallTarget(session, generation)) {
       finish('已收到飞书撤回，但原会话已变更或无法续聊，未向 Agent 发送撤回通知。');
       return;
@@ -968,6 +979,29 @@ export class FeishuTopics {
       return;
     }
     this.recall.finishNotice(id);
+  }
+
+  private codexHandoff(row: Topic) {
+    const ticket = this.db.db.prepare('SELECT generation FROM feishu_codex_handoffs WHERE topic_id=? AND epoch=?')
+      .get(row.id, row.epoch) as { generation: string } | undefined;
+    return ticket?.generation;
+  }
+
+  private async prepareCodexHandoff(row: Topic, session: SessionMeta, isCurrent: () => boolean) {
+    const generation = this.db.historyGeneration(session.id);
+    if (!session.controls?.codexHandoff || !generation || !this.hub.checkCodexHandoff || !this.hub.sendViaCodexHandoff) {
+      return '此会话暂不可交接。请确认设备在线并打开原话题。';
+    }
+    try { await this.hub.checkCodexHandoff(session.id, generation); }
+    catch (error) {
+      return error instanceof CodexHandoffRejected || error instanceof NodeCommandNotDispatchedError
+        ? error.message : '设备未确认会话可以交接。请在桌面端确认任务已结束，再点击接续。';
+    }
+    if (!isCurrent() || this.db.historyGeneration(session.id) !== generation) return;
+    this.db.db.prepare(`INSERT INTO feishu_codex_handoffs(topic_id,epoch,generation) VALUES (?,?,?)
+      ON CONFLICT(topic_id) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation`)
+      .run(row.id, row.epoch, generation);
+    return '可以尝试接续。直接在此话题发送文字，设备会再次检查写入权。任务结束后会释放会话。发送 /返回桌面 可关闭飞书交接。';
   }
 
   private selectedCodex(row: Topic) {
@@ -1052,11 +1086,18 @@ export class FeishuTopics {
     if (selected && (session.agent !== 'codex' || selected.generation !== this.db.historyGeneration(session.id))) {
       throw new CodexSettingsRejected('会话已变化。请重新选择模型，或发送 /模型 默认。消息未发送。');
     }
-    this.recall.sending(id, this.recallTarget(session), Date.now(), promptKey(text), session.lastSeq);
+    const handoff = this.codexHandoff(row);
+    // Recall notifications can start a new turn. For handed-off messages, keep
+    // the receipt but require the owner to handle recall without reopening the thread.
+    const recallTarget = this.recallTarget(session);
+    this.recall.sending(id, handoff ? 'handoff:' + recallTarget : recallTarget, Date.now(), promptKey(text), session.lastSeq);
     try {
-      const delivery = selected
+      const settings = selected && { model: selected.model, effort: selected.effort };
+      const delivery = handoff
+        ? await this.hub.sendViaCodexHandoff!(session.id, handoff, text, settings)
+        : selected
         ? await this.hub.sendToSession(session.id, text, 'feishu', selected.generation, undefined,
-          { model: selected.model, effort: selected.effort })
+          settings)
         : exportId
         ? await this.hub.sendToSession(session.id, text, 'feishu', generation, exportId)
         : generation ? await this.hub.sendToSession(session.id, text, 'feishu', generation)
@@ -1065,7 +1106,7 @@ export class FeishuTopics {
       this.recall.settle(id, 'accepted');
     } catch (error) {
       if (error instanceof NodeCommandNotDispatchedError || error instanceof OrcaWriterBusyError ||
-          error instanceof CodexSettingsRejected) this.recall.notDispatched(id);
+          error instanceof CodexSettingsRejected || error instanceof CodexHandoffRejected) this.recall.notDispatched(id);
       else this.recall.settle(id, 'unknown');
       throw error;
     } finally {
@@ -1135,6 +1176,27 @@ export class FeishuTopics {
       return;
     }
     const session = this.db.getSession(row.session_id);
+    if (session?.agent === 'codex') {
+      const command = event.kind === 'action' && event.action === 'codexHandoff' ? '/接续原会话'
+        : event.kind === 'text' && !event.attachments?.length ? event.text.trim() : '';
+      if (command === '/接续原会话' || command === '/返回桌面') {
+        this.feedback.finish(feedback);
+        let reply: string | undefined;
+        if (command === '/接续原会话') reply = await this.prepareCodexHandoff(row, session, isCurrent);
+        else {
+          this.db.db.prepare('DELETE FROM feishu_codex_handoffs WHERE topic_id=? AND epoch=?').run(row.id, row.epoch);
+          reply = '已关闭飞书交接。正在执行的任务结束后将释放会话。';
+        }
+        if (reply && isCurrent()) this.enqueue(row.id, reply, this.postKey(row, event.eventId));
+        return;
+      }
+    }
+    const handoff = this.codexHandoff(row);
+    if (handoff && event.kind === 'text' && event.attachments?.length) {
+      this.feedback.finish(feedback);
+      this.enqueue(row.id, '交接续聊仅支持文字。请尝试发送文字或发送 /返回桌面。', this.postKey(row, event.eventId));
+      return;
+    }
     const modelCommand = choice?.command ?? (event.kind === 'action' && event.action === 'codexSettings' ? '/模型'
       : session?.agent === 'codex' && event.kind === 'text' && !event.attachments?.length && /^\/(模型|强度)(?:\s|$)/u.test(event.text.trim())
         ? event.text : undefined);
@@ -1147,7 +1209,7 @@ export class FeishuTopics {
     const configuredText = session?.agent === 'codex' && session.controls?.model && this.selectedCodex(row) &&
       event.kind === 'text' && !event.attachments?.length;
     if (!session || (isHistoryOnlyAgent(session.agent) && isReadOnlySession(session)) ||
-      (event.kind === 'text' && !fileRequest && !configuredText && isReadOnlySession(session))) {
+      (event.kind === 'text' && !fileRequest && !handoff && !configuredText && isReadOnlySession(session))) {
       this.feedback.finish(feedback);
       if (session) this.enqueue(row.id, session.agent === 'hermes'
         ? `此会话只读。${hermesGuidance}`
@@ -1196,7 +1258,9 @@ export class FeishuTopics {
       }
     } catch (error) {
       this.feedback.finish(feedback);
-      receipt = error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? error.message
+      receipt = error instanceof CodexHandoffRejected ? error.message + ' 消息未发送。'
+        : handoff && error instanceof NodeCommandNotDispatchedError ? error.message
+        : error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? error.message
         : session.agent === 'antigravity' ? '投递未确认。请先在 Antigravity 桌面端原会话核对，避免重复发送。'
         : session.agent === 'hermes' ? `操作未确认。${hermesGuidance}` : '操作未确认；请先检查设备状态再重试。';
     }

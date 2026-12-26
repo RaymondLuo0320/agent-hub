@@ -6,7 +6,7 @@ import type { Server } from 'node:http';
 import { HubDB, publicMessage } from './db.ts';
 import { allowedHost } from './http.ts';
 import { cachedHistory, recentLimit, recentTurns, validHistoryOptions, type HubHistoryPage } from './history.ts';
-import { envelope, CodexSettingsRejected, codexSettingValue, type CodexModel, type CodexTurnSettings, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
+import { envelope, CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, type CodexModel, type CodexTurnSettings, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
   type NodeClaudeFinishedPayload, type NodeHermesFinishedPayload, type SessionMessage, type SessionMeta, type SessionStatus,
   type SessionTurnResult, type PeerBinding, type SessionInput } from '../../shared/types.ts';
 import { exportBasename, FEISHU_CHUNK_BYTES } from '../../shared/feishu-export.ts';
@@ -662,11 +662,39 @@ export class Hub {
     const pending = this.pendingRpc.get(payload?.for);
     if (!pending || pending.ws !== this.nodes.get(deviceId)?.ws) return;
     if (msg.name === 'error' && payload.code === OrcaWriterBusyError.code) pending.reject(new OrcaWriterBusyError());
+    else if (msg.name === 'error' && payload.code === CodexHandoffRejected.code) {
+      pending.reject(new CodexHandoffRejected(String(payload.error ?? '设备拒绝交接').slice(0, 180)));
+    }
     else if (msg.name === 'error' && payload.code === CodexSettingsRejected.code) {
       pending.reject(new CodexSettingsRejected(String(payload.error ?? '设备拒绝模型设置').slice(0, 180)));
     }
     else if (msg.name !== 'ack' || payload.ok !== true) pending.reject(new Error(String(payload.error ?? '设备拒绝请求').slice(0, 400)));
     else pending.resolve(payload.result);
+  }
+
+  private codexHandoffTarget(sessionId: string, generation: string) {
+    const session = this.db.getSession(sessionId);
+    if (session?.agent !== 'codex' || !session.controls?.codexHandoff) {
+      throw new NodeCommandNotDispatchedError('此 Codex 会话不支持交接。');
+    }
+    const live = this.nodes.get(session.deviceId)?.live.get(sessionId);
+    if (!generation || this.db.historyGeneration(sessionId) !== generation || live?.generation !== generation) {
+      throw new NodeCommandNotDispatchedError('设备离线或会话已变化，请重新打开会话。');
+    }
+    return session;
+  }
+
+  async checkCodexHandoff(sessionId: string, generation: string) {
+    const session = this.codexHandoffTarget(sessionId, generation);
+    const result = await this.callNode(session.deviceId, 'session.codexHandoffReady', { sessionId: session.localId, generation });
+    if (result?.ready !== true) throw new NodeCommandNotDispatchedError('设备未确认原会话已释放。');
+  }
+
+  async sendViaCodexHandoff(sessionId: string, generation: string, text: string, settings?: CodexTurnSettings): Promise<'accepted'> {
+    const session = this.codexHandoffTarget(sessionId, generation);
+    const result = await this.callNode(session.deviceId, 'session.sendCodexHandoff', { sessionId: session.localId, generation, text, settings });
+    if (result?.delivery !== 'accepted') throw new Error('设备未确认交接消息的投递');
+    return result.delivery;
   }
 
   private codexSettingsTarget(session: SessionMeta, generation?: string) {

@@ -39,7 +39,7 @@ export type FeishuAttachment = { type: 'image' | 'file'; key: string; name: stri
 export type FeishuEvent =
   | (DMEvent & { kind: 'text'; message: string; root?: string; thread?: string; related: boolean; text: string;
     attachments?: FeishuAttachment[]; textWithMentions?: string })
-  | (DMEvent & { kind: 'action'; root: string; action: 'stop' | 'replay' | 'select' | 'answer' | 'codexSettings' | 'codexChoice'; token?: string; input?: string })
+  | (DMEvent & { kind: 'action'; root: string; action: 'stop' | 'replay' | 'select' | 'answer' | 'codexSettings' | 'codexChoice' | 'codexHandoff'; token?: string; input?: string })
   | (DMEvent & { kind: 'recall'; message: string });
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -163,7 +163,8 @@ export function parseFeishuEvent(cfg: FeishuScope, type: FeishuEvent['kind'], da
     || !validId(context?.open_chat_id, 'oc_') || !validId(context.open_message_id, 'om_')
     || !validId(data.event_id, '')) return;
   const value = action?.value;
-  if (value?.command !== 'stop' && value?.command !== 'replay' && value?.command !== 'codexSettings'
+  if (group && value?.command === 'codexHandoff') return;
+  if (value?.command !== 'stop' && value?.command !== 'replay' && value?.command !== 'codexSettings' && value?.command !== 'codexHandoff'
     && !((value?.command === 'select' || value?.command === 'answer' || value?.command === 'codexChoice') &&
       typeof value.token === 'string' && /^[a-f\d-]{36}$/.test(value.token))) return;
   return {
@@ -575,11 +576,13 @@ export function sessionTopicCard(session: SessionMeta, device: string, status: s
     field(`${plain(device, 100)} | ${agentName(session.agent, true)} | ${status}`),
     field(`项目：${plain(session.cwd.split(/[\\/]/).filter(Boolean).at(-1) || session.cwd || '未命名', 120)}`),
     field(!readOnly ? '请在本卡片的话题中回复。'
-      : session.agent === 'codex' && session.controls?.model ? '请先在话题中选择模型与推理强度，再发送消息。'
+      : session.agent === 'codex' && session.controls?.codexHandoff ? '释放桌面端的会话后，点击接续原会话。'
+        : session.agent === 'codex' && session.controls?.model ? '请先在话题中选择模型与推理强度，再发送消息。'
         : '只读会话，可查看最近对话。'),
     ...(preview ? [field(plain(preview, 1200))] : []),
     ...(receipt && (!isHistoryOnlyAgent(session.agent) || !readOnly) ? [field(plain(receipt, 180))] : []),
     button('查看最近对话', 'replay'),
+    ...(session.agent === 'codex' && session.originator === 'Codex Desktop' && session.controls?.codexHandoff ? [button('接续原会话', 'codexHandoff')] : []),
     ...(session.agent === 'codex' && session.controls?.model ? [button('模型与推理强度', 'codexSettings')] : []),
     ...(canStop && !isHistoryOnlyAgent(session.agent) ? [button('停止当前任务', 'stop')] : []),
   ]);

@@ -345,3 +345,44 @@ test('Codex catalog validates model choices and app-server receives selected mod
     threadId: one.localId, input: [{ type: 'text', text: 'test' }], ...settings,
   }]]);
 });
+
+test('explicit Desktop handoff honors busy and unknown locks and releases the original thread after a turn', async () => {
+  let lock: 'busy' | 'missing' | 'free' = 'busy';
+  let raced = false;
+  const calls: string[] = [];
+  const desktopSession = { ...one, originator: 'Codex Desktop' };
+  const client = new Client((method, params) => {
+    assert.equal(params.threadId, one.localId);
+    calls.push(method);
+    switch (method) {
+      case 'thread/resume':
+        if (raced) throw activeWriter(method);
+        return { thread: { id: one.localId, cwd: one.cwd } };
+      case 'turn/start': return { turn: { id: uid(11) } };
+      case 'thread/unsubscribe': return { status: 'unsubscribed' };
+      default: assert.fail(method);
+    }
+  });
+  const writers = new CodexWriters(async () => client, () => ({
+    async sendMessage() { assert.fail('handoff must not use the Desktop bridge'); },
+    async hasLoadedThread() { assert.fail('handoff must not probe the Desktop bridge'); },
+  }), () => lock);
+  const send = () => writers.send(desktopSession, 'fixture', undefined, true, undefined, true);
+  assert.throws(() => writers.checkHandoff(one.localId), /仍被占用/);
+  await assert.rejects(send(), /仍被占用/);
+  lock = 'missing';
+  await assert.rejects(send(), /无法确认/);
+  assert.deepEqual(calls, []);
+  lock = 'free';
+  writers.checkHandoff(one.localId);
+  raced = true;
+  await assert.rejects(send(), /刚被其他/);
+  assert.deepEqual(calls, ['thread/resume']);
+  raced = false;
+  await send();
+  await assert.rejects(send(), /上一条消息/);
+  assert.deepEqual(calls, ['thread/resume', 'thread/resume', 'turn/start']);
+  client.complete(one.localId, uid(11));
+  await wait();
+  assert.equal(calls.at(-1), 'thread/unsubscribe');
+});

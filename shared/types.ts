@@ -22,7 +22,11 @@ export class CodexSettingsRejected extends Error {
   static readonly code = 'codexSettingsRejected';
 }
 
-export interface SessionControls { send: boolean; stop: boolean; model: boolean; create?: boolean }
+export class CodexHandoffRejected extends Error {
+  static readonly code = 'codexHandoffRejected';
+}
+
+export interface SessionControls { send: boolean; stop: boolean; model: boolean; create?: boolean; codexHandoff?: boolean }
 
 /** A live prompt, separate from public transcript rows. The provider RPC id stays on the Node. */
 export interface SessionInput {

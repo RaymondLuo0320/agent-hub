@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
-import { envelope, CodexSettingsRejected, codexSettingValue, OrcaWriterBusyError, publicMessage, type Envelope, type HelloPayload, type HistoryPage, type HistoryReadOptions,
+import { envelope, CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, OrcaWriterBusyError, publicMessage, type Envelope, type HelloPayload, type HistoryPage, type HistoryReadOptions,
   type NodeHermesCreatePayload, type NodeHermesCreateResult, type SessionMeta, type SessionMessage, type SessionTurnResult } from '../../shared/types.ts';
 import { DshAdapter } from './dsh-adapter.ts';
 import { CodexAdapter } from './codex-adapter.ts';
@@ -368,6 +368,28 @@ export async function main(options: NodeOptions = {}) {
             reply({});
             break;
           }
+          case 'session.codexHandoffReady': {
+            const session = codexHandoffTarget(p.sessionId, p.generation);
+            codexWriters.checkHandoff(session.localId);
+            reply({ ready: true });
+            break;
+          }
+          case 'session.sendCodexHandoff': {
+            const session = codexHandoffTarget(p.sessionId, p.generation);
+            if (typeof p.text !== 'string' || !p.text.trim() || p.text.length > 100000 ||
+                (p.settings !== undefined && (!session.controls?.model ||
+                  !codexSettingValue(p.settings?.model) || !codexSettingValue(p.settings?.effort)))) {
+              throw new CodexHandoffRejected('原会话的消息或模型设置无效。');
+            }
+            const settings = p.settings && { model: p.settings.model, effort: p.settings.effort };
+            await codexWriters.send(session, p.text, () => {
+              if (codexHandoffTarget(p.sessionId, p.generation).cwd !== session.cwd) {
+                throw new CodexHandoffRejected('原会话的项目目录已变化。请重新打开会话。');
+              }
+            }, true, settings, true);
+            reply({ delivery: 'accepted' });
+            break;
+          }
           case 'session.codexModels': {
             if (!hasCodex) throw new Error('此设备没有启用 Codex');
             codexSettingsTarget(p.sessionId, p.generation);
@@ -554,6 +576,7 @@ export async function main(options: NodeOptions = {}) {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(envelope('error', {
           for: msg.id, error: (err as Error).message, ...(err instanceof OrcaWriterBusyError && { code: OrcaWriterBusyError.code }),
           ...(err instanceof CodexSettingsRejected && { code: CodexSettingsRejected.code }),
+          ...(err instanceof CodexHandoffRejected && { code: CodexHandoffRejected.code }),
         }, 'error')));
       }
     });
@@ -602,6 +625,15 @@ export async function main(options: NodeOptions = {}) {
       catch { return undefined; }
     }
     return { owner, transcript };
+  }
+
+  function codexHandoffTarget(id: string, generation: string) {
+    const session = knownSessions.get(`codex:${id}`);
+    const current = syncedFiles.get(`codex:${id}`)?.generation;
+    if (!session?.controls?.codexHandoff || !generation || current !== generation || !codexCliAvailable() || process.env.CODEX_USE_DAEMON === '1') {
+      throw new CodexHandoffRejected('设备未确认可以交接此会话。请重新打开会话。');
+    }
+    return session;
   }
 
   function codexSettingsTarget(id: string, generation: string) {
@@ -951,8 +983,10 @@ export async function main(options: NodeOptions = {}) {
         if (s.agent === 'codex') {
           if (codexWriters.prompts.list(s.localId).some(input => input.blocking)) s.status = 'waiting_input';
           s.controls = s.originator === 'Codex Desktop'
-            ? { send: desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId) }
-            : { send: cli, stop: codexWriters.canCancel(s.localId), model: cli };
+            ? { send: desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId),
+              codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }
+            : { send: cli, stop: codexWriters.canCancel(s.localId), model: cli,
+              ...(s.originator === 'agenthub' && { codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }) };
           if (!s.controls.send) codexWriters.prompts.clearAsync(s.localId);
         } else if (s.agent === 'antigravity') {
           s.controls = antigravityControls(s.localId);
