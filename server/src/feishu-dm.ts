@@ -51,14 +51,17 @@ export class FeishuDM {
   private transport: FeishuTransport;
   private peers?: PeerMailbox;
   private pairUrl?: string;
+  private authorized: () => boolean;
   private peerOrigin: { ownerId?: string; via: { channel: string; appId: string } };
 
-  constructor(db: HubDB, hub: MenuHub, topics: FeishuTopics, transport: FeishuTransport, cfg: FeishuScope, peers?: PeerMailbox, pairUrl?: string) {
+  constructor(db: HubDB, hub: MenuHub, topics: FeishuTopics, transport: FeishuTransport, cfg: FeishuScope, peers?: PeerMailbox,
+    pairUrl?: string, authorized = () => true) {
+    this.authorized = authorized;
     this.db = db; this.hub = hub; this.topics = topics; this.transport = transport;
     this.peers = peers;
     this.pairUrl = pairUrl;
     this.peerOrigin = { ownerId: cfg.ownerId, via: { channel: 'feishu', appId: cfg.appId } };
-    this.scope = `${cfg.appId}:${cfg.tenant ?? ''}:${cfg.owner}`;
+    this.scope = `${cfg.appId}:${cfg.tenant ?? ''}:${cfg.owner}` + (cfg.bindingId ? ':' + cfg.bindingId : '');
     db.db.exec(`CREATE TABLE IF NOT EXISTS feishu_dm_choices (
       scope TEXT NOT NULL, token TEXT NOT NULL, chat TEXT NOT NULL, root TEXT NOT NULL,
       expires_at INTEGER NOT NULL, choice TEXT NOT NULL, PRIMARY KEY(scope,token)
@@ -72,7 +75,7 @@ export class FeishuDM {
     if (!this.topics.claim(event.eventId) || this.queued >= 32) return;
     const id = event.kind === 'text' ? this.topics.trackDm(event) : undefined;
     if (event.kind === 'text' && id === undefined) return;
-    const isCurrent = () => id === undefined || this.topics.isInboundCurrent(id);
+    const isCurrent = () => this.authorized() && (id === undefined || this.topics.isInboundCurrent(id));
     this.queued++;
     this.queue = this.queue.then(async () => {
       if (!isCurrent()) return;

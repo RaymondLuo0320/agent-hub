@@ -441,8 +441,8 @@ export async function main(options: NodeOptions = {}) {
                 throw new CodexSettingsRejected('请等当前 Codex 任务完成后再发送。');
               }
               const settings = configured ? { model: p.settings.model, effort: p.settings.effort } : undefined;
-              await codexWriters.send(target, p.text, beforeSend, p.source === 'feishu', settings);
-              reply({ delivery: 'accepted' });
+              const delivery = await codexWriters.send(target, p.text, beforeSend, p.source === 'feishu', settings);
+              reply({ delivery });
             } else if (session.agent === 'antigravity' && antigravityBridge) {
               await antigravityBridge.send(session, msg.id, p.text, beforeSend);
               reply({ delivery: 'accepted' });
@@ -639,7 +639,7 @@ export async function main(options: NodeOptions = {}) {
   function codexSettingsTarget(id: string, generation: string) {
     const session = lookup(id, 'codex');
     const key = `codex:${id}`;
-    if (!generation || !codexCliAvailable() ||
+    if (!generation || (session.originator === 'codex_work_desktop' && !codexWriters.workEnabled) || !codexCliAvailable() ||
         (session.originator === 'Codex Desktop' && !codexAdapter?.createdHere(id)) ||
         generation !== (syncedFiles.get(key)?.generation ?? provisional.get(key))) {
       throw new CodexSettingsRejected('此会话暂不支持通过飞书设置模型或推理强度。');
@@ -982,11 +982,14 @@ export async function main(options: NodeOptions = {}) {
         }
         if (s.agent === 'codex') {
           if (codexWriters.prompts.list(s.localId).some(input => input.blocking)) s.status = 'waiting_input';
-          s.controls = s.originator === 'Codex Desktop'
+          const work = s.originator === 'codex_work_desktop';
+          if (work && !codexWriters.workEnabled) {
+            s.controls = { send: false, stop: false, model: false };
+          } else s.controls = s.originator === 'Codex Desktop'
             ? { send: desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId),
               codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }
             : { send: cli, stop: codexWriters.canCancel(s.localId), model: cli,
-              ...(s.originator === 'agenthub' && { codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }) };
+              ...((work || s.originator === 'agenthub') && { codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }) };
           if (!s.controls.send) codexWriters.prompts.clearAsync(s.localId);
         } else if (s.agent === 'antigravity') {
           s.controls = antigravityControls(s.localId);
@@ -1010,7 +1013,7 @@ export async function main(options: NodeOptions = {}) {
             if (adapter instanceof CodexAdapter) {
               const inputs = adapter.takeInputs(file);
               if (s.controls?.send) codexWriters.prompts.project(s.localId, inputs,
-                text => codexWriters.send(lookup(s.localId, 'codex'), text, undefined, true));
+                async text => { await codexWriters.send(lookup(s.localId, 'codex'), text, undefined, true); });
             }
             if (messages.length || results.length) send(envelope('session.append', {
               sessionId: s.localId, agent: s.agent, messages, generation, replace: false, lastSeq: s.lastSeq,

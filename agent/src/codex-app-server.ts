@@ -2,6 +2,7 @@
 // 参考 Orca 的 codex-app-server-connection：spawn codex app-server 进程，
 // 每行一个 JSON 对象：请求 {id, method, params}，响应 {id, result|error}，通知 {method, params}
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { codexCommand } from './codex-cli.ts';
 import { EventEmitter } from 'node:events';
 import { codexSettingValue, type CodexModel } from '../../shared/types.ts';
@@ -215,6 +216,18 @@ export class CodexAppServerClient extends EventEmitter {
     }, 30000);
     if (!validCodexId(result?.turn?.id)) throw new Error('Codex 未返回有效 turn id');
     return result.turn.id;
+  }
+
+  /** Queue on the original thread. A missing receipt must never trigger a second submission. */
+  async queueMessage(threadId: string, text: string): Promise<void> {
+    const clientUserMessageId = randomUUID();
+    const result = await this.request('thread/queue/add', {
+      threadId, input: [{ type: 'text', text }], clientUserMessageId,
+    }, 15000);
+    const queued = result?.queuedSubmission;
+    if (!validCodexId(queued?.id) || queued.clientUserMessageId !== clientUserMessageId) {
+      throw new Error('Codex 排队回执不匹配，请先核对原会话，避免重复发送');
+    }
   }
 
   /** 取消正在进行的 turn */

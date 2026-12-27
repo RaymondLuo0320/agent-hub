@@ -1,4 +1,5 @@
 import { sharedReceiver } from './feishu-shared.ts';
+import { feishuAccounts } from './feishu-accounts.ts';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,15 +35,22 @@ if (pagesUrl) {
 const hub = new Hub(db, server, peers, pages);
 let topics: FeishuTopics | undefined;
 function connectFeishu(cfg: FeishuScope, transport: FeishuTransport,
-  listen: (receive: (event: FeishuEvent) => void, topics: FeishuTopics) => () => void | Promise<void>) {
+  listen: (receive: (event: FeishuEvent) => void, topics: FeishuTopics,
+    accounts?: ReturnType<typeof feishuAccounts>) => () => void | Promise<void>) {
   if (!server.listening) return;
   const sessionTopics = new FeishuTopics(db, hub, transport, cfg);
   const port = (server.address() as import('node:net').AddressInfo).port;
-  const dm = new FeishuDM(db, hub, sessionTopics, transport, cfg, peers, hubAddresses(process.env, port).remote);
-  const stopFeishu = listen(event => { void dm.dispatch(event); }, sessionTopics);
+  const pairUrl = hubAddresses(process.env, port).remote;
+  const dm = new FeishuDM(db, hub, sessionTopics, transport, cfg, peers, pairUrl);
+  const accounts = process.env.AGENTHUB_FEISHU_DUAL === '1' && process.env.AGENTHUB_SHARE_ENABLED !== '1' &&
+    transport instanceof FeishuConnector && 'appSecret' in cfg && cfg.tenant
+    ? feishuAccounts(db, hub, cfg as import('./feishu.ts').FeishuConfig, transport, sessionTopics, pairUrl) : undefined;
+  const stopFeishu = listen(event => { void dm.dispatch(event); }, sessionTopics, accounts);
   topics = sessionTopics;
-  const unobserve = hub.observeSessions(change => sessionTopics.observe(change));
-  const worker = setInterval(() => { void sessionTopics.flush().catch(() => console.error('[feishu] topic worker failed')); }, 1000);
+  const unobserve = hub.observeSessions(change => { sessionTopics.observe(change); accounts?.observe(change); });
+  const worker = setInterval(() => {
+    void Promise.all([sessionTopics.flush(), accounts?.flush()]).catch(() => console.error('[feishu] topic worker failed'));
+  }, 1000);
   worker.unref();
   const cleanup = async () => {
     topics = undefined;
@@ -61,8 +69,8 @@ async function initFeishu() {
   const sdkConfig = configuredFeishu();
   if (sdkConfig) {
     const transport = new FeishuConnector(sdkConfig);
-    connectFeishu(sdkConfig, transport, (receive, topics) => startFeishu(sdkConfig, receive, undefined,
-      sharedReceiver(sdkConfig, topics, hub, transport)));
+    connectFeishu(sdkConfig, transport, (receive, topics, accounts) => startFeishu(sdkConfig, receive, undefined,
+      sharedReceiver(sdkConfig, topics, hub, transport), accounts?.receive));
     return;
   }
   const cli = localFeishuCli();

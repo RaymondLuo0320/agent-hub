@@ -133,6 +133,8 @@ test('Node routes through cached metadata, preserves create group and acknowledg
     const messages = [{ sessionId: '${id}', seq: 2, kind: 'assistant', role: 'assistant', text: 'first live answer', time: 1 }];
     const added = [{ ...messages[0], seq: 5, text: 'continued live answer' }];
     CodexAdapter.prototype.list = () => [
+      { id: '', deviceId: '', localId: 'work-fixture', agent: 'codex', originator: 'codex_work_desktop', title: 'Work',
+        cwd, status: 'idle', createdAt: 1, updatedAt: 1, lastSeq: 1, file: 'work', generation: 'work-v1' },
       { id: '', deviceId: '', localId: 'orca-fixture', agent: 'codex', originator: 'orca_desktop', title: 'Home',
         cwd, status: 'idle', createdAt: 1, updatedAt: 1, lastSeq: 1, file: 'orca', generation: 'orca-fixture' },
       { id: '', deviceId: '', localId: 'desktop-fixture', agent: 'codex', originator: 'Codex Desktop', title: 'desktop',
@@ -147,7 +149,10 @@ test('Node routes through cached metadata, preserves create group and acknowledg
       : file === 'created' ? [{ seq: 3, startSeq: 1, outcome: 'success' }] : [];
     Client.prototype.start = async function() { this.ready = true; };
     Client.prototype.request = async function(method, params) {
-      if (method === 'thread/resume' && params.threadId === 'orca-fixture') {
+      if (method === 'thread/queue/add' && params.threadId === 'work-fixture') {
+        return { queuedSubmission: { id: '${turn}', clientUserMessageId: params.clientUserMessageId } };
+      }
+      if (method === 'thread/resume' && ['orca-fixture', 'work-fixture'].includes(params.threadId)) {
         throw new CodexRpcError(method, 'fixture already has an active writer');
       }
       if (method === 'thread/start') return {thread: {id: '${id}', cwd: params.cwd}};
@@ -180,6 +185,7 @@ test('Node routes through cached metadata, preserves create group and acknowledg
     cwd: home, env: { HOME: home, USERPROFILE: home, PATH: home, SystemRoot: process.env.SystemRoot,
       AGENTHUB_HUB: `ws://127.0.0.1:${address.port}`, AGENTHUB_POLL_MS: '20',
       AGENTHUB_ADAPTERS: 'dsh,codex,claude-code', AGENTHUB_CLAUDE_BIN: preload,
+      AGENTHUB_CODEX_WORK_HISTORY: '1', AGENTHUB_CODEX_WORK_WRITE: '1',
       AGENTHUB_FEISHU_EXPORT_DIR: exportRoot, CODEX_APP_TOOLS_PIPE_PATH: pipe }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -213,6 +219,10 @@ test('Node routes through cached metadata, preserves create group and acknowledg
   assert.equal((await call('session.watch', { sessions: [{ agent: 'codex', sessionId: id }] })).name, 'ack');
   assert.equal(received.some(row => row.name === 'session.prune'), false);
   const payload = { sessionId: id, text: 'private-fixture-text' };
+  const work = received.find(row => row.name === 'session.upsert' && row.payload.session.localId === 'work-fixture');
+  assert.deepEqual(work.payload.session.controls, { send: true, stop: false, model: true, codexHandoff: true });
+  const queued = await call('session.send', { sessionId: 'work-fixture', agent: 'codex', source: 'feishu', text: 'fixture' });
+  assert.deepEqual(queued.payload.result, { delivery: 'queued' });
   const busy = await call('session.send', { ...payload, sessionId: 'orca-fixture', agent: 'codex' });
   assert.equal(busy.name, 'error');
   assert.equal(busy.payload.code, 'orca_writer_busy');

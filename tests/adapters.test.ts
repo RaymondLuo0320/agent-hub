@@ -366,6 +366,33 @@ test('Codex recognizes a longer in-place rewrite and keeps its new generation af
   assert.equal(restartedAgain.readHistory(id, f.file, continued.generation!, {}).messages[1].text, 'much longer corrected answer');
 });
 
+test('Codex Work history requires both device opt-in and a real index entry', t => {
+  const { file, indexFile } = fixture(t, 'codex', []);
+  const root = path.dirname(file);
+  const header = codex('session_meta', { id, cwd: 'fixture', originator: 'codex_work_desktop' });
+  fs.writeFileSync(file, lines([header, cmsg('user', 'input_text', 'first')]));
+  const next = file.replace('.jsonl', `_${'bbbbbbbb-1111-2222-3333-444444444444'}.jsonl`);
+  fs.writeFileSync(next, lines([codex('session_meta', { id, cwd: 'fixture', originator: 'agenthub' }),
+    cmsg('assistant', 'output_text', 'continued')]));
+  assert.deepEqual(new CodexAdapter(root, indexFile, false).list(), []);
+  const adapter = new CodexAdapter(root, indexFile, true);
+  const sessions = adapter.list();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].originator, 'codex_work_desktop');
+  assert.equal(sessions[0].cwd, 'fixture');
+  assert.deepEqual(adapter.readAll(id, next).map(m => m.text), ['first', 'continued']);
+  adapter.loadCreated(path.dirname(root), 'mine');
+  adapter.rememberCreated('mine', id);
+  fs.writeFileSync(indexFile, '');
+  assert.deepEqual(adapter.list(), []);
+  fs.writeFileSync(indexFile, lines([{ id, thread_name: 'indexed' }]));
+  assert.equal(adapter.list()[0].title, 'indexed');
+  for (const part of [file, next]) {
+    fs.writeFileSync(part, lines([codex('session_meta', { id, originator: 'botmux-codex-app' })]));
+  }
+  assert.deepEqual(adapter.list(), []);
+});
+
 test('unindexed Desktop rollout is recovered only for the creating Hub device', t => {
   const { file, indexFile } = fixture(t, 'codex', []);
   const root = path.dirname(file), directory = path.dirname(root);

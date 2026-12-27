@@ -151,6 +151,13 @@ Hermes 数据库、运行 CLI、访问 Hub 或输出凭据、设备 ID 和绝对
 或先保持前台运行。Codex CLI 写入需要后台环境的 `PATH` 能找到 Codex；终端初始化
 脚本中临时设置的 `PATH` 不一定可见。
 
+Codex 工作模式（`codex_work_desktop`）会话默认隐藏。要在个人 Hub 和飞书中查看本机已索引的工作模式会话，
+请在设备端启动环境设置 `AGENTHUB_CODEX_WORK_HISTORY=1` 并重启设备端。只读取 Codex
+`session_index.jsonl` 中已登记的工作模式会话。再设置 `AGENTHUB_CODEX_WORK_WRITE=1` 可开启原会话续聊。
+直接在飞书话题发送文字或附件即可。桌面端占用时，设备通过 Codex 原生队列投递，排队消息沿用原会话设置。
+如已选择其他模型，可发送 `/模型 默认` 后重发，或等待桌面端释放会话。设备直接执行时支持指定模型、
+推理强度、停止任务和处理审批卡片。桌面端执行的任务仍由桌面端停止和审批。移除写入开关并重启设备端可恢复只读。
+
 使用新版 DSH 时，通过当前 DSH 发行版的本地插件安装流程加载随包附带的
 `dsh-connector/`（`@local/agenthub-dsh-connector`）。插件启用后，执行
 `agenthub.mjs configure --dsh-bridge http://127.0.0.1:18700`（加上本系统的 Node 命令），

@@ -29,11 +29,16 @@ export function readCodexIndex(file = codexIndexFile()): Map<string, CodexIndexE
 }
 
 type Origins = Map<string, { stamp: string; origin: string | null; firstEvent: number }>;
-const excluded = new Set(['codex_work_desktop', 'botmux-codex-app']);
+function visibleOrigin(origin: string | null | undefined, indexed: boolean, includeWork: boolean) {
+  if (origin === 'codex_work_desktop') return includeWork && indexed;
+  return origin !== 'botmux-codex-app';
+}
 
-export function scanCodexSessions(root = codexSessionsRoot(), index = readCodexIndex(path.join(path.dirname(root), 'session_index.jsonl')), origins: Origins = new Map()): CodexSessionFile[] {
+export function scanCodexSessions(root = codexSessionsRoot(), index = readCodexIndex(path.join(path.dirname(root), 'session_index.jsonl')),
+  origins: Origins = new Map(), includeWork = process.env.AGENTHUB_CODEX_WORK_HISTORY === '1', created?: ReadonlySet<string>): CodexSessionFile[] {
   const latest = new Map<string, Array<{ file: string; firstEvent: number; birthtime: number; nameTime: string }>>();
   const found = new Set<string>();
+  const hiddenWork = new Set<string>();
   function walk(dir: string) {
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
@@ -55,16 +60,21 @@ export function scanCodexSessions(root = codexSessionsRoot(), index = readCodexI
       }
       const origin = entryOrigin.origin;
       const id = match[2];
-      if (origin && excluded.has(origin)) continue;
+      if (!visibleOrigin(origin, index.has(id), includeWork)) {
+        if (origin === 'codex_work_desktop') hiddenWork.add(id);
+        continue;
+      }
       // AgentHub's app-server identifies itself as `agenthub`; this is the
       // authoritative local rollout created through our own authenticated API.
-      if (!index.has(id) && origin !== 'codex_exec' && origin !== 'codex-tui' && origin !== 'agenthub') continue;
+      if (!index.has(id) && !created?.has(id) && origin !== 'codex_exec' && origin !== 'codex-tui' && origin !== 'agenthub') continue;
       const prev = latest.get(id) ?? [];
       prev.push({ file, firstEvent: entryOrigin.firstEvent, birthtime: stat.birthtimeMs, nameTime: match[1] });
       latest.set(id, prev);
     }
   }
   if (fs.existsSync(root)) walk(root);
+  // Resuming a Work thread can add an agenthub segment under the same ID.
+  for (const id of hiddenWork) latest.delete(id);
   for (const key of origins.keys()) if (!found.has(key)) origins.delete(key);
   return [...latest].map(([sessionId, parts]) => {
     // The suffix is a random continuation id, not a sortable timestamp.
@@ -186,12 +196,15 @@ export class CodexAdapter extends FileAdapter {
   name = 'codex';
   private root: string;
   private indexFile: string;
+  private includeWork: boolean;
   private origins: Origins = new Map();
   private index = new Map<string, CodexIndexEntry>();
   private indexStamp?: string;
   private rolloutFiles = new Map<string, string[]>();
-  constructor(root = codexSessionsRoot(), indexFile = path.join(path.dirname(root), 'session_index.jsonl')) {
+  constructor(root = codexSessionsRoot(), indexFile = path.join(path.dirname(root), 'session_index.jsonl'),
+    includeWork = process.env.AGENTHUB_CODEX_WORK_HISTORY === '1') {
     super(); this.root = root; this.indexFile = indexFile;
+    this.includeWork = includeWork;
   }
 
   // Some app-server builds write "Codex Desktop" rollouts without indexing
@@ -231,11 +244,7 @@ export class CodexAdapter extends FileAdapter {
       this.index = readCodexIndex(this.indexFile);
       this.indexStamp = stamp;
     }
-    const visible = new Map(this.index);
-    for (const id of this.created) {
-      if (!visible.has(id)) visible.set(id, { id, thread_name: '', updated_at: '' });
-    }
-    const files = scanCodexSessions(this.root, visible, this.origins);
+    const files = scanCodexSessions(this.root, this.index, this.origins, this.includeWork, this.created);
     const nextFiles = new Map(files.map(f => [f.file, f.files ?? [f.file]]));
     this.rolloutFiles = nextFiles;
     this.forgetMissing(new Set(nextFiles.keys()), new Set([...nextFiles.values()].map(parts => parts[0])));
@@ -243,7 +252,7 @@ export class CodexAdapter extends FileAdapter {
     for (const f of files) {
       try {
         const meta = this.metadata(f.sessionId, f.file, collect && (collect(f.sessionId) ? 'live' : false));
-        if (!meta || (meta.originator && excluded.has(meta.originator))) continue;
+        if (!meta) continue;
         const title = this.index.get(f.sessionId)?.thread_name;
         if (title && !injectedText(title)) meta.title = title;
         if (meta.originator === 'orca_desktop') {
@@ -266,9 +275,13 @@ export class CodexAdapter extends FileAdapter {
     const events: CodexEvent[] = [];
     for (const [i, part] of files.entries()) {
       const rollout = readCodexSessionFile(part, sizes[i]);
+      // A large header may not fit in the scan buffer. Check each continuation before merging.
+      if (!visibleOrigin(rollout.meta?.originator, this.index.has(localId), this.includeWork)) return null;
       meta ??= rollout.meta;
-      // A continuation can move to Desktop. Keep creation metadata but route by the latest writer.
-      if (typeof rollout.meta?.originator === 'string' && rollout.meta.originator) originator = rollout.meta.originator;
+      // Route by the latest writer, preserving Work policy across all continuations.
+      if (originator !== 'codex_work_desktop' && typeof rollout.meta?.originator === 'string' && rollout.meta.originator) {
+        originator = rollout.meta.originator;
+      }
       events.push(...rollout.events);
     }
     if (!meta) return null;

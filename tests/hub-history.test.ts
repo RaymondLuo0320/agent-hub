@@ -98,6 +98,14 @@ test('Hub unions scoped watches, sends local IDs, and removes subscriptions on c
   hub.watchTopic(session.id, true);
   const node = await attach(device);
   await watch(node, [{ agent: 'codex', sessionId: 'local' }]);
+  // The same native session can simultaneously be open in two DMs and a group.
+  hub.watchTopic(session.id, true, 'company');
+  hub.watchTopic(session.id, true, 'group');
+  hub.watchTopic(session.id, false, 'company');
+  hub.watchTopic(session.id, false, 'group');
+  await node.barrier();
+  assert.equal(node.frames.filter(frame => frame.name === 'session.watch').length, 0);
+  assert.deepEqual(db.readMessages(session.id), [cached]);
   const webA = await attachClient();
   const webB = await attachClient();
   assert.equal((await webA.rpc('session.subscribe', { sessionId: session.id })).name, 'ack');

@@ -53,7 +53,7 @@ test('initial prompt owns its writer; early completion releases before a fast sa
       default: assert.fail(method);
     }
   });
-  let followup: Promise<void> | undefined;
+  let followup: ReturnType<CodexWriters['send']> | undefined;
   await writers.create(one.cwd, 'initial fixture', thread => {
     assert.equal(thread.id, one.localId);
     followup = writers.send(one, 'follow-up fixture');
@@ -191,6 +191,71 @@ test('different threads are independent; disconnect and closed notifications inv
   await wait();
   assert.equal(writers.canCancel(two.localId), true);
   assert.deepEqual(current.methods(), ['thread/resume', 'turn/start']);
+});
+
+test('Codex Work history never starts a writer or uses the desktop bridge', async () => {
+  const writers = new CodexWriters(async () => assert.fail('unexpected CLI'), () => assert.fail('unexpected bridge'), undefined, false);
+  const session = { ...one, originator: 'codex_work_desktop' };
+  await assert.rejects(writers.send(session, 'fixture'), /只读/);
+  await assert.rejects(writers.send(session, 'fixture', undefined, true, undefined, true), /只读/);
+});
+
+test('Work sends to the same thread with settings and owns approvals and interrupt only until completion', async () => {
+  const session = { ...one, originator: 'codex_work_desktop' };
+  const settings = { model: 'fixture', effort: 'high' };
+  const client = new Client((method, params) => {
+    assert.equal(params.threadId, one.localId);
+    if (method === 'thread/resume') return { thread: { id: one.localId } };
+    if (method === 'turn/start') {
+      assert.deepEqual(params, { threadId: one.localId, input: [{ type: 'text', text: 'fixture' }], ...settings });
+      return { turn: { id: uid(11) } };
+    }
+    if (method === 'turn/interrupt') { assert.equal(params.turnId, uid(11)); return {}; }
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    assert.fail(method);
+  });
+  const writers = new CodexWriters(async () => client, () => undefined, undefined, true);
+  assert.equal(await writers.send(session, 'fixture', undefined, true, settings), 'accepted');
+  assert.equal(writers.canCancel(one.localId), true);
+  client.emit('serverRequest', { id: 1, method: 'item/commandExecution/requestApproval',
+    params: { threadId: one.localId, turnId: uid(11), command: 'echo fixture' } });
+  assert.equal(writers.prompts.list(one.localId)[0].kind, 'approval');
+  await writers.cancel(session);
+  client.complete(one.localId, uid(11), 'interrupted');
+  await wait();
+  assert.deepEqual(client.methods(), ['thread/resume', 'turn/start', 'turn/interrupt', 'thread/unsubscribe']);
+  assert.equal(writers.canCancel(one.localId), false);
+  assert.deepEqual(writers.prompts.list(one.localId), []);
+});
+
+test('busy Work queues once after revalidation, checks receipts and never drops settings or steals a writer', async () => {
+  const session = { ...one, originator: 'codex_work_desktop' };
+  let checked = false;
+  const client = new Client((method, params) => {
+    if (method === 'thread/resume') throw activeWriter(method);
+    assert.equal(method, 'thread/queue/add');
+    assert.equal(checked, true);
+    assert.equal(params.threadId, one.localId);
+    assert.deepEqual(params.input, [{ type: 'text', text: 'attachment path' }]);
+    return { queuedSubmission: { id: uid(42), clientUserMessageId: params.clientUserMessageId } };
+  });
+  const writers = new CodexWriters(async () => client, () => assert.fail('bridge'), () => 'free', true);
+  assert.equal(await writers.send(session, 'attachment path', () => { checked = true; }, true), 'queued');
+  assert.equal(writers.canCancel(one.localId), false);
+  await assert.rejects(writers.send(session, 'stale', () => { throw new Error('changed'); }), /changed/);
+  await assert.rejects(writers.send(session, 'configured', undefined, true, { model: 'fixture', effort: 'high' }), /模型 默认/);
+  await assert.rejects(writers.send(session, 'handoff', undefined, true, undefined, true), /释放/);
+  assert.equal(client.methods().filter(m => m === 'thread/queue/add').length, 1);
+  for (const result of [undefined, { id: uid(1), clientUserMessageId: 'wrong' }, new Error('timeout')]) {
+    client.calls = [];
+    client.handle = method => {
+      if (method === 'thread/resume') throw activeWriter(method);
+      if (result instanceof Error) throw result;
+      return { queuedSubmission: result };
+    };
+    await assert.rejects(writers.send(session, 'uncertain'), /回执|timeout/);
+    assert.deepEqual(client.methods(), ['thread/resume', 'thread/queue/add']);
+  }
 });
 
 test('AgentHub falls back on pre-turn conflicts without probing; Orca needs Desktop confirmation', async () => {

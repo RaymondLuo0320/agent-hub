@@ -29,15 +29,18 @@ export class CodexWriters {
   private getClient: () => Promise<CodexAppServerClient>;
   private getDesktop: () => Desktop | undefined;
   private writerStatus: typeof codexWriterStatus;
+  readonly workEnabled: boolean;
 
   constructor(
     getClient: () => Promise<CodexAppServerClient>,
     getDesktop: () => Desktop | undefined,
     writerStatus = codexWriterStatus,
+    workEnabled = process.env.AGENTHUB_CODEX_WORK_WRITE === '1',
   ) {
     this.getClient = getClient;
     this.getDesktop = getDesktop;
     this.writerStatus = writerStatus;
+    this.workEnabled = workEnabled;
   }
 
   private serial<T>(threadId: string, operation: () => Promise<T>): Promise<T> {
@@ -175,15 +178,17 @@ export class CodexWriters {
   }
 
   send(session: Session, text: string, beforeSend?: () => void, interactive = false,
-    settings?: CodexTurnSettings, handoff = false) {
+    settings?: CodexTurnSettings, handoff = false): Promise<'accepted' | 'queued'> {
     const { localId: id } = session;
-    return this.serial(id, async () => {
+    return this.serial<'accepted' | 'queued'>(id, async () => {
+      const work = session.originator === 'codex_work_desktop';
+      if (work && !this.workEnabled) throw new Error('Codex 工作模式会话只读，请在桌面端续聊');
       if (session.originator === 'Codex Desktop' && !handoff) {
         if (settings) throw new CodexSettingsRejected('请在桌面端为此会话设置模型与推理强度。消息未发送。');
         const desktop = this.getDesktop();
         if (!desktop) throw new Error('未发现 Codex 桌面端本机连接');
         await desktop.sendMessage(id, text, beforeSend);
-        return;
+        return 'accepted';
       }
       let writer = this.writers.get(id);
       if (writer && this.canRelease(writer)) {
@@ -199,6 +204,14 @@ export class CodexWriters {
         catch (err) {
           if (!(err instanceof CodexRpcError && err.method === 'thread/resume' && err.kind === 'activeWriter')) throw err;
           if (handoff) throw new CodexHandoffRejected('原会话刚被其他 Codex 客户端打开。请释放后再发送。');
+          // Only a definite writer conflict before turn/start permits queueing.
+          // The owning client consumes the queue using its own model and effort.
+          if (work) {
+            if (settings) throw new CodexSettingsRejected('桌面端占用中，排队只支持原会话设置。请发送 /模型 默认 后重发，或等桌面端释放会话。消息未发送。');
+            beforeSend?.();
+            await client.queueMessage(id, text);
+            return 'queued';
+          }
           if (settings) throw new CodexSettingsRejected('此会话正由其他 Codex 客户端使用。消息未发送。');
           const fromOrca = session.originator === 'orca_desktop';
           if (!fromOrca && session.originator !== 'agenthub') throw err;
@@ -207,7 +220,7 @@ export class CodexWriters {
           if (fromOrca && !await desktop?.hasLoadedThread(id)) throw new OrcaWriterBusyError();
           if (!desktop) throw err;
           await desktop.sendMessage(id, text, beforeSend);
-          return;
+          return 'accepted';
         }
         if (!client.isReady) throw new Error('Codex app-server 已断开');
         writer = { client, fresh: false, active: new Set() };
@@ -227,6 +240,7 @@ export class CodexWriters {
         throw err;
       }
       await this.startTurn(id, writer, text, settings);
+      return 'accepted';
     });
   }
 

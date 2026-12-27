@@ -87,6 +87,7 @@ export class FeishuTopics {
   private feedback: FeishuFeedback;
   private recall: FeishuRecall;
   private scope: string;
+  private readonly collaborationRoom: boolean;
   readonly chat: string;
   private flushing = false;
   private commands = new Map<string, { task: Promise<void>; count: number }>();
@@ -96,13 +97,16 @@ export class FeishuTopics {
   private replayedDialogue = new Map<string, Map<number, ReplaySource>>();
   private cleanAt = 0;
   private codexChoices = new Map<string, CodexChoice>();
+  private authorized: () => boolean;
 
-  constructor(db: HubDB, hub: FeishuTopics['hub'], transport: FeishuTransport, cfg: FeishuScope) {
+  constructor(db: HubDB, hub: FeishuTopics['hub'], transport: FeishuTransport, cfg: FeishuScope, authorized = () => true) {
+    this.authorized = authorized;
     this.db = db;
     this.hub = hub;
     this.transport = transport;
     this.chat = cfg.owner;
-    this.scope = `dm:${cfg.appId}:${cfg.tenant ?? ''}:${cfg.owner}`;
+    this.collaborationRoom = !!cfg.collaborationRoom;
+    this.scope = `dm:${cfg.appId}:${cfg.tenant ?? ''}:${cfg.owner}` + (cfg.bindingId ? ':' + cfg.bindingId : '');
     this.inputs = new FeishuInputs(transport, id => {
       const row = this.find(id);
       if (row?.mode === 'active' && row.root && row.dm_chat) return { root: row.root, chat: row.dm_chat };
@@ -187,13 +191,20 @@ export class FeishuTopics {
     if (this.hub.watchTopic) {
       const active = this.db.db.prepare("SELECT session_id FROM feishu_topics WHERE scope=? AND chat=? AND mode='active'")
         .all(this.scope, this.chat) as Pick<Topic, 'session_id'>[];
-      for (const { session_id } of active) this.hub.watchTopic(session_id, true);
+      for (const { session_id } of active) this.hub.watchTopic(session_id, true, this.scope);
     }
   }
 
   private find(sessionId: string): Topic | undefined {
     return this.db.db.prepare('SELECT * FROM feishu_topics WHERE scope=? AND chat=? AND session_id=?')
       .get(this.scope, this.chat, sessionId) as Topic | undefined;
+  }
+
+  matchesRoomThread(chat: string, root: string | undefined, thread: string | undefined) {
+    if (!this.collaborationRoom || !this.authorized() || !thread || typeof thread !== 'string' ||
+        (root != null && typeof root !== 'string')) return false;
+    return !!this.db.db.prepare("SELECT 1 FROM feishu_topics WHERE scope=? AND chat=? AND dm_chat=? AND mode='active' AND root IS NOT NULL AND thread=? AND (? IS NULL OR root=?)")
+      .get(this.scope, this.chat, chat, thread, root ?? null, root ?? null);
   }
 
   codexBinding(chat: string, root: string, thread: string) {
@@ -233,6 +244,7 @@ export class FeishuTopics {
   }
 
   setMode(sessionId: string, mode: Mode) {
+    if (mode === 'active' && !this.authorized()) return null;
     if (!this.db.getSession(sessionId)) return null;
     if (mode === 'active') {
       this.db.db.prepare(`INSERT INTO feishu_topics(id,scope,chat,session_id) VALUES (?,?,?,?)
@@ -260,8 +272,14 @@ export class FeishuTopics {
       this.inputs.sync(sessionId, []);
       if (released) this.hub.trimHistory?.(sessionId);
     }
-    this.hub.watchTopic?.(sessionId, mode === 'active');
+    this.hub.watchTopic?.(sessionId, mode === 'active', this.scope);
     return this.info(sessionId);
+  }
+
+  unbindAll() {
+    const rows = this.db.db.prepare("SELECT session_id FROM feishu_topics WHERE scope=? AND mode='active'")
+      .all(this.scope) as Pick<Topic, 'session_id'>[];
+    for (const row of rows) this.setMode(row.session_id, 'unbound');
   }
 
   async open(sessionId: string, replay = true, inbound?: number) {
@@ -280,7 +298,9 @@ export class FeishuTopics {
         finally { this.replayWaiters.delete(inbound); }
       } else await task;
     }
-    else if (row && !existing) this.enqueue(row.id, '会话已就绪。请在这个话题内发送第一条消息。', randomUUID());
+    else if (row && !existing) this.enqueue(row.id, this.collaborationRoom
+      ? '已连接原会话。请在此话题内发送 /群状态 检查连接。若未开通群消息权限，请先 @机器人。'
+      : '会话已就绪。请在这个话题内发送第一条消息。', randomUUID());
     return this.info(sessionId);
   }
 
@@ -560,6 +580,7 @@ export class FeishuTopics {
   }
 
   async flush(now = Date.now()) {
+    if (!this.authorized()) return;
     this.feedback.sweep(now);
     this.recall.sweep(now, this.transport, event => { void this.recallInbound(event, now); });
     for (const id of this.recall.pendingNotices(now)) void this.notifyRecall(id);
@@ -595,7 +616,7 @@ export class FeishuTopics {
     const label = status === 'idle' && session.outcome ? outcomeNames[session.outcome] : statusNames[status as keyof typeof statusNames] ?? '未知';
     const canStop = !isHistoryOnlyAgent(session.agent) && session.originator !== 'Codex Desktop' && session.controls?.stop !== false
       && (status === 'running' || status === 'waiting_input');
-    const rootCard = sessionTopicCard(session, device, label, row.preview, row.receipt, canStop);
+    const rootCard = sessionTopicCard(session, device, label, row.preview, row.receipt, canStop, this.collaborationRoom);
     try {
       let root = row.root, thread = row.thread, dmChat = row.dm_chat;
       let sentRevision = row.revision;
@@ -603,7 +624,7 @@ export class FeishuTopics {
         await this.transport.updateRoot(root, rootCard);
       } else {
         // Retries reuse the same body. Keep replaceable transcript text out of it.
-        const initial = sessionTopicCard(session, device, label, '', '', false);
+        const initial = sessionTopicCard(session, device, label, '', '', false, this.collaborationRoom);
         const initialRevision = row.preview || row.receipt || canStop ? row.revision - 1 : row.revision;
         this.db.db.prepare(`UPDATE feishu_topics SET created_attempt=?,root_card=?,root_revision=?
           WHERE id=? AND created_attempt IS NULL`).run(now, JSON.stringify(initial), initialRevision, row.id);
@@ -994,6 +1015,9 @@ export class FeishuTopics {
     }
     try { await this.hub.checkCodexHandoff(session.id, generation); }
     catch (error) {
+      if (session.originator === 'codex_work_desktop' && error instanceof CodexHandoffRejected && !this.codexHandoff(row)) {
+        return error.message + ' 也可以直接在话题发送文字或附件，桌面端占用时会按原会话设置排队。';
+      }
       return error instanceof CodexHandoffRejected || error instanceof NodeCommandNotDispatchedError
         ? error.message : '设备未确认会话可以交接。请在桌面端确认任务已结束，再点击接续。';
     }
@@ -1001,7 +1025,8 @@ export class FeishuTopics {
     this.db.db.prepare(`INSERT INTO feishu_codex_handoffs(topic_id,epoch,generation) VALUES (?,?,?)
       ON CONFLICT(topic_id) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation`)
       .run(row.id, row.epoch, generation);
-    return '可以尝试接续。直接在此话题发送文字，设备会再次检查写入权。任务结束后会释放会话。发送 /返回桌面 可关闭飞书交接。';
+    const content = session.originator === 'codex_work_desktop' ? '文字或附件' : '文字';
+    return `可以尝试接续。直接在此话题发送${content}，设备会再次检查写入权。任务结束后会释放会话。发送 /返回桌面 可关闭飞书交接。`;
   }
 
   private selectedCodex(row: Topic) {
@@ -1104,6 +1129,7 @@ export class FeishuTopics {
           : await this.hub.sendToSession(session.id, text, 'feishu');
       if (delivery !== 'accepted' && delivery !== 'queued') throw new Error('Inbound delivery is unknown');
       this.recall.settle(id, 'accepted');
+      return delivery;
     } catch (error) {
       if (error instanceof NodeCommandNotDispatchedError || error instanceof OrcaWriterBusyError ||
           error instanceof CodexSettingsRejected || error instanceof CodexHandoffRejected) this.recall.notDispatched(id);
@@ -1114,7 +1140,17 @@ export class FeishuTopics {
     }
   }
 
+  private confirmDelivery(row: Topic, session: SessionMeta, delivery: 'accepted' | 'queued', eventId: string) {
+    this.db.db.prepare("UPDATE feishu_topics SET receipt='',revision=revision+1 WHERE id=? AND receipt<>''").run(row.id);
+    if (session.agent === 'codex' && session.originator === 'codex_work_desktop') {
+      this.enqueue(row.id, delivery === 'queued'
+        ? '消息已排入 Codex 原会话，等待桌面端执行。无需重发。'
+        : 'Codex 已在原会话开始执行。', this.postKey(row, eventId));
+    }
+  }
+
   dispatch(event: FeishuEvent, now = Date.now()): Promise<void> | undefined {
+    if (!this.authorized()) return;
     if (event.kind === 'recall') return this.recallInbound(event, now);
     const thread = event.kind === 'text' ? event.thread : undefined;
     if (event.kind === 'text' && !thread) {
@@ -1136,6 +1172,10 @@ export class FeishuTopics {
         thread ?? null, thread ?? null) as Topic | undefined;
     const session = row && this.db.getSession(row.session_id);
     if (!row || !session) return;
+    if (this.collaborationRoom && event.kind === 'text' && !event.attachments?.length && event.text.trim() === '/群状态') {
+      this.enqueue(row.id, '已收到你的群消息，本话题已连接原会话。本次检查未向 Codex 提交任务。', this.postKey(row, event.eventId));
+      return;
+    }
     if (choice && (choice.epoch !== row.epoch || choice.generation !== this.db.historyGeneration(row.session_id))) return;
     const already = this.commands.get(row.id);
     if (already && already.count >= 32) return;
@@ -1164,7 +1204,7 @@ export class FeishuTopics {
     target: SessionTarget | undefined, inbound: number | undefined, choice?: CodexChoice) {
     const isCurrent = () => {
       const current = this.find(row.session_id);
-      return current?.mode === 'active' && current.id === row.id && current.epoch === row.epoch && current.root === row.root
+      return this.authorized() && current?.mode === 'active' && current.id === row.id && current.epoch === row.epoch && current.root === row.root
         && (inbound === undefined || this.recall.active(inbound))
         && (!choice || choice.generation === this.db.historyGeneration(row.session_id));
     };
@@ -1192,7 +1232,7 @@ export class FeishuTopics {
       }
     }
     const handoff = this.codexHandoff(row);
-    if (handoff && event.kind === 'text' && event.attachments?.length) {
+    if (handoff && session?.originator !== 'codex_work_desktop' && event.kind === 'text' && event.attachments?.length) {
       this.feedback.finish(feedback);
       this.enqueue(row.id, '交接续聊仅支持文字。请尝试发送文字或发送 /返回桌面。', this.postKey(row, event.eventId));
       return;
@@ -1250,10 +1290,9 @@ export class FeishuTopics {
           generation = target.generation;
         }
         this.feedback.sending(feedback, session.lastSeq);
-        await this.sendInbound(row, inbound!, session, event.text, generation);
+        const delivery = await this.sendInbound(row, inbound!, session, event.text, generation);
         this.feedback.accepted(feedback);
-        if (isCurrent()) this.db.db.prepare("UPDATE feishu_topics SET receipt='',revision=revision+1 WHERE id=? AND receipt<>''")
-          .run(row.id);
+        if (isCurrent()) this.confirmDelivery(row, session, delivery, event.eventId);
         return;
       }
     } catch (error) {
@@ -1261,6 +1300,7 @@ export class FeishuTopics {
       receipt = error instanceof CodexHandoffRejected ? error.message + ' 消息未发送。'
         : handoff && error instanceof NodeCommandNotDispatchedError ? error.message
         : error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? error.message
+        : session.originator === 'codex_work_desktop' ? '操作未确认。请先检查 Codex 原会话和排队消息，避免重复发送。'
         : session.agent === 'antigravity' ? '投递未确认。请先在 Antigravity 桌面端原会话核对，避免重复发送。'
         : session.agent === 'hermes' ? `操作未确认。${hermesGuidance}` : '操作未确认；请先检查设备状态再重试。';
     }
@@ -1320,17 +1360,16 @@ export class FeishuTopics {
       ].join('\n');
       sending = true;
       this.feedback.sending(feedback, session.lastSeq, prompt);
-      if (session.agent === 'hermes' && exportId) {
-        await this.sendInbound(row, inbound, session, prompt, generation, exportId);
-        if (isCurrent()) this.hermesExports.set(row.id, { epoch: row.epoch, id: exportId });
-      } else await this.sendInbound(row, inbound, session, prompt, generation);
+      const hermesExport = session.agent === 'hermes' ? exportId : undefined;
+      const delivery = await this.sendInbound(row, inbound, session, prompt, generation, hermesExport);
+      if (hermesExport && isCurrent()) this.hermesExports.set(row.id, { epoch: row.epoch, id: hermesExport });
       this.feedback.accepted(feedback);
-      if (isCurrent()) this.db.db.prepare("UPDATE feishu_topics SET receipt='',revision=revision+1 WHERE id=? AND receipt<>''")
-        .run(row.id);
+      if (isCurrent()) this.confirmDelivery(row, session, delivery, event.eventId);
     } catch (error) {
       this.feedback.finish(feedback);
       if (isCurrent()) this.enqueue(row.id, sending
-        ? error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? `附件已保存到设备。${error.message}`
+        ? error instanceof CodexHandoffRejected ? `附件已保存到设备，消息未发送。${error.message}`
+          : error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? `附件已保存到设备。${error.message}`
           : original.agent === 'hermes' ? `附件消息投递未确认。${hermesGuidance}`
           : '附件消息投递未确认；请先检查设备状态，再决定是否重试。'
         : error instanceof FeishuLegacyFrameError ? error.message

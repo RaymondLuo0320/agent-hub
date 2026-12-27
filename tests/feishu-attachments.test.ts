@@ -429,6 +429,7 @@ async function topicFixture(t: TestContext, options: {
   download?: (message: string, attachment: FeishuAttachment) => Promise<Buffer>;
   import?: Hub['writeFeishuImport'];
   send?: Hub['sendToSession'];
+  handoff?: Hub['sendViaCodexHandoff'];
 } = {}) {
   const db = new HubDB(':memory:');
   t.after(() => db.db.close());
@@ -442,6 +443,8 @@ async function topicFixture(t: TestContext, options: {
   let roots = 0;
   const hub = {
     nodes: new Map(), async createSession() { assert.fail('Must not create a session'); },
+    async checkCodexHandoff() { assert.ok(options.handoff); },
+    sendViaCodexHandoff: options.handoff,
     async stopSession() { assert.fail('Must not stop a session'); },
     async readFeishuExport() { assert.fail('Must not read an export'); },
     async writeFeishuImport(...args: Parameters<Hub['writeFeishuImport']>) {
@@ -472,6 +475,39 @@ async function topicFixture(t: TestContext, options: {
   await topics.flush();
   return { id, session, db, downloadCalls, importCalls, sendCalls, replies, reactions, topics, dm, upsert, roots: () => roots };
 }
+
+test('Work receipts distinguish native queue and direct execution for text and attachments', async t => {
+  let delivery: 'queued' | 'accepted' = 'queued';
+  const f = await topicFixture(t, { send: async () => delivery });
+  f.upsert({ ...f.session, originator: 'codex_work_desktop', controls: { send: true, stop: false, model: true } });
+  const text = input('om_queued', [], 'hello');
+  await f.dm.dispatch(text);
+  await f.dm.dispatch(text);
+  await f.topics.flush();
+  await f.dm.dispatch(input('om_queued_file'));
+  await f.topics.flush();
+  delivery = 'accepted';
+  await f.dm.dispatch(input('om_direct', [], 'again'));
+  await f.topics.flush();
+  assert.equal(f.sendCalls.length, 3);
+  assert.equal(f.sendCalls[1][3], generation);
+  assert.match(String(f.sendCalls[1][1]), /Quarterly Report/);
+  assert.equal(f.replies.filter(([, text]) => text.includes('已排入')).length, 2);
+  assert.equal(f.replies.filter(([, text]) => text.includes('开始执行')).length, 1);
+});
+
+test('Work handoff forwards saved files on the original generation without a second send', async t => {
+  const deliveries: unknown[][] = [];
+  const f = await topicFixture(t, { handoff: async (...args) => { deliveries.push(args); return 'accepted'; } });
+  f.upsert({ ...f.session, originator: 'codex_work_desktop',
+    controls: { send: true, stop: false, model: true, codexHandoff: true } });
+  await f.dm.dispatch(input('om_handoff', [], '/接续原会话'));
+  await f.dm.dispatch(input('om_handoff_file'));
+  assert.equal(deliveries.length, 1);
+  assert.deepEqual(deliveries[0].slice(0, 2), [f.id, generation]);
+  assert.match(String(deliveries[0][2]), /Quarterly Report/);
+  assert.equal(f.sendCalls.length, 0);
+});
 
 test('attachment batches use one serialized delivery, avoid the menu and match feedback to the final prompt', async t => {
   const f = await topicFixture(t);

@@ -15,6 +15,8 @@ export interface FeishuScope {
   owner: string;
   ownerId?: string;
   tenant?: string;
+  bindingId?: string;
+  collaborationRoom?: boolean;
   peerGroup?: { chat: string; owners: Map<string, string>; idType: 'user_id' | 'open_id'; firstSeq?: number; project?: string };
 }
 
@@ -179,9 +181,15 @@ export function parseFeishuEvent(cfg: FeishuScope, type: FeishuEvent['kind'], da
 const sdkLogger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 
 type SharedReceiver = (data: unknown) => Promise<boolean>;
-export function feishuDispatcher(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, shared?: SharedReceiver) {
+export type AccountReceiver = (type: FeishuEvent['kind'], data: unknown) => Promise<boolean>;
+export function feishuDispatcher(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, shared?: SharedReceiver,
+  accounts?: AccountReceiver) {
   const dispatcher = new EventDispatcher({ logger: sdkLogger });
-  const handle = (type: FeishuEvent['kind'], data: unknown) => {
+  const handle = async (type: FeishuEvent['kind'], data: unknown) => {
+    try {
+      if (accounts && await accounts(type, data)) return;
+      if (type === 'text' && shared && await shared(data)) return;
+    } catch { console.error('[feishu] receive failed'); return; }
     const event = parseFeishuEvent(cfg, type, data);
     if (!event) return;
     // Rich posts must never turn a sharing command into a private Codex prompt.
@@ -189,18 +197,14 @@ export function feishuDispatcher(cfg: FeishuConfig, onEvent: (event: FeishuEvent
     try { onEvent(event); } catch { console.error('[feishu] failed to queue event'); }
   };
   return dispatcher.register({
-    'im.message.receive_v1': async data => {
-      try {
-        if (shared && await shared(data)) return;
-        handle('text', data);
-      } catch { console.error('[feishu] receive failed'); }
-    },
-    'im.message.recalled_v1': async data => { handle('recall', data); },
-    'card.action.trigger': async (data: unknown) => { handle('action', data); },
+    'im.message.receive_v1': data => handle('text', data),
+    'im.message.recalled_v1': data => handle('recall', data),
+    'card.action.trigger': (data: unknown) => handle('action', data),
   });
 }
 
-export function startFeishu(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, onReady?: () => void, shared?: SharedReceiver) {
+export function startFeishu(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => void, onReady?: () => void, shared?: SharedReceiver,
+  accounts?: AccountReceiver) {
   const ws = new WSClient({
     appId: cfg.appId, appSecret: cfg.appSecret, domain: Domain.Feishu, logger: sdkLogger, autoReconnect: true,
     onReady: () => { console.log('[feishu] long connection ready'); onReady?.(); },
@@ -208,7 +212,7 @@ export function startFeishu(cfg: FeishuConfig, onEvent: (event: FeishuEvent) => 
     onReconnecting: () => console.log('[feishu] long connection reconnecting'),
     onReconnected: () => console.log('[feishu] long connection reconnected'),
   });
-  void ws.start({ eventDispatcher: feishuDispatcher(cfg, onEvent, shared) }).catch(() => console.error('[feishu] long connection failed to start'));
+  void ws.start({ eventDispatcher: feishuDispatcher(cfg, onEvent, shared, accounts) }).catch(() => console.error('[feishu] long connection failed to start'));
   return () => ws.close();
 }
 
@@ -388,6 +392,24 @@ export class FeishuConnector implements FeishuTransport {
     const result = await this.groups!.chatMembers.isInChat({ path: { chat_id: chat } });
     check(result);
     return result.data?.is_in_chat === true;
+  }
+
+  async dedicatedPartner(chat: string, owner: string): Promise<string | undefined> {
+    const result = await this.groups!.chat.get({ path: { chat_id: chat }, params: { user_id_type: 'open_id' } });
+    check(result);
+    const info = result.data;
+    if (info?.chat_type !== 'private' || Number(info.user_count) !== 2 || Number(info.bot_count) !== 1) return;
+    // In a two-person chat, the owner and one human admin identify the full roster.
+    const officers = new Set([info.owner_id, ...(info.user_manager_id_list ?? [])]);
+    const members = info.owner_id_type === 'open_id' && officers.size === 2 && officers.has(owner) &&
+      [...officers].every(id => validId(id, 'ou_')) ? officers : await this.peerGroupUsers(chat, 'open_id');
+    if (members.size !== 2 || !members.has(owner)) return;
+    const partner = [...members].find(id => id !== owner);
+    if (validId(partner, 'ou_') && partner.length > 3) return partner;
+  }
+
+  async dedicatedGroup(chat: string, owner: string, second: string) {
+    return await this.dedicatedPartner(chat, owner) === second;
   }
 
   async createRoot(card: unknown, idempotencyKey: string, chat?: string): Promise<FeishuRoot> {
@@ -570,19 +592,22 @@ export const card = (title: string, elements: unknown[]) => ({
   body: { elements },
 });
 
-export function sessionTopicCard(session: SessionMeta, device: string, status: string, preview: string, receipt: string, canStop: boolean) {
+export function sessionTopicCard(session: SessionMeta, device: string, status: string, preview: string, receipt: string,
+  canStop: boolean, room = false) {
   const readOnly = isReadOnlySession(session);
   return card(session.title || session.localId, [
     field(`${plain(device, 100)} | ${agentName(session.agent, true)} | ${status}`),
     field(`项目：${plain(session.cwd.split(/[\\/]/).filter(Boolean).at(-1) || session.cwd || '未命名', 120)}`),
-    field(!readOnly ? '请在本卡片的话题中回复。'
+    field(room ? (readOnly ? '只读会话，可查看最近对话。' : '在本卡片话题内直接发消息即可续聊。发送 /群状态 检查连接，未开通群消息权限时请先 @机器人。')
+      : !readOnly ? '请在本卡片的话题中回复。'
       : session.agent === 'codex' && session.controls?.codexHandoff ? '释放桌面端的会话后，点击接续原会话。'
         : session.agent === 'codex' && session.controls?.model ? '请先在话题中选择模型与推理强度，再发送消息。'
         : '只读会话，可查看最近对话。'),
     ...(preview ? [field(plain(preview, 1200))] : []),
     ...(receipt && (!isHistoryOnlyAgent(session.agent) || !readOnly) ? [field(plain(receipt, 180))] : []),
     button('查看最近对话', 'replay'),
-    ...(session.agent === 'codex' && session.originator === 'Codex Desktop' && session.controls?.codexHandoff ? [button('接续原会话', 'codexHandoff')] : []),
+    ...(!room && session.agent === 'codex' && (session.originator === 'Codex Desktop' || session.originator === 'codex_work_desktop')
+      && session.controls?.codexHandoff ? [button('接续原会话', 'codexHandoff')] : []),
     ...(session.agent === 'codex' && session.controls?.model ? [button('模型与推理强度', 'codexSettings')] : []),
     ...(canStop && !isHistoryOnlyAgent(session.agent) ? [button('停止当前任务', 'stop')] : []),
   ]);

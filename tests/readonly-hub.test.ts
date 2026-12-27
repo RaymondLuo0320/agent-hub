@@ -25,7 +25,9 @@ test('Claude Code and Hermes replay in Feishu and Web without altering legacy ca
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   t.after(async () => {
-    await Promise.all(sockets.map(ws => {
+    // The Hub's close handlers also access the DB after the client disconnects.
+    const peers = [...hub.wssNodes.clients, ...hub.wssClients.clients];
+    await Promise.all([...sockets, ...peers].map(ws => {
       if (ws.readyState === WebSocket.CLOSED) return;
       const done = once(ws, 'close');
       ws.terminate();
@@ -89,8 +91,8 @@ test('Claude Code and Hermes replay in Feishu and Web without altering legacy ca
     await once(ws, 'open');
     send('hello', { history: true, device: { name, platform, adapters } });
     const settle = async () => { const pong = once(ws, 'pong'); ws.ping(); await pong; };
-    const add = (agent: string, controls?: SessionMeta['controls'], originator?: string) => {
-      const session: SessionMeta = { id: 'node-local', deviceId, localId, agent, cwd, title: `${agent} example`,
+    const add = (agent: string, controls?: SessionMeta['controls'], originator?: string, id = localId) => {
+      const session: SessionMeta = { id: 'node-local', deviceId, localId: id, agent, cwd, title: `${agent} ${id === localId ? 'example' : id}`,
         createdAt: 1, updatedAt: 2, lastSeq: 2, status: 'running', controls, originator };
       send('session.upsert', { session, generation, baseline: true });
     };
@@ -101,6 +103,7 @@ test('Claude Code and Hermes replay in Feishu and Web without altering legacy ca
   const windows = await pair('Windows', 'win32', ['codex', 'dsh']);
   for (const { agent } of opened) linux.add(agent, agent === 'dsh' ? { send: false, stop: true, model: false } : undefined);
   windows.add('codex', { send: false, stop: false, model: false }, 'Codex Desktop');
+  windows.add('codex', { send: false, stop: false, model: false }, 'codex_work_desktop', 'work');
   windows.add('dsh');
   await Promise.all([linux.settle(), windows.settle()]);
 
@@ -203,6 +206,8 @@ test('Claude Code and Hermes replay in Feishu and Web without altering legacy ca
 
   await select('Windows - Codex · 在线', devices);
   await select('example · Windows · codex');
+  assert.ok(buttons().some(element => element.text.content === 'codex work · Windows · codex · example · 只读'));
+  await assert.rejects(hub.sendToSession(db.resolveNodeSession(windows.deviceId, 'work', 'codex')!, 'fixture', 'web'), /续聊控制未配置/);
   assert.ok(buttons().some(element => element.text.content === '在此设备和项目新建会话'));
   assert.equal((await hub.createSession({ deviceId: windows.deviceId, agent: 'codex', cwd })).localId, 'new');
 

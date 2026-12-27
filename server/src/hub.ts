@@ -75,7 +75,7 @@ export class Hub {
   db: HubDB;
   private mailbox?: Mailbox;
   private pages?: Mailbox;
-  private topicWatches = new Set<string>();
+  private topicWatches = new Map<string, Set<string>>();
   private sessionObservers = new Set<(change: SessionChange) => void>();
 
   observeSessions(observer: (change: SessionChange) => void) {
@@ -357,7 +357,7 @@ export class Hub {
           for (const conn of this.clients) {
             for (const id of conn.subscriptions) if (!this.db.getSession(id)) conn.subscriptions.delete(id);
           }
-          for (const id of this.topicWatches) if (!this.db.getSession(id)) this.topicWatches.delete(id);
+          for (const id of this.topicWatches.keys()) if (!this.db.getSession(id)) this.topicWatches.delete(id);
           this.refreshWatches(deviceId);
           console.log(`[hub] pruned ${removed} ${p.agent} sessions from ${deviceId}`);
           this.broadcast({ name: 'session.pruned', payload: { agent: p.agent, deviceId } });
@@ -471,7 +471,7 @@ export class Hub {
   private refreshWatches(deviceId: string) {
     const connection = this.nodes.get(deviceId);
     if (!connection?.history || connection.ws.readyState !== WebSocket.OPEN) return;
-    const ids = new Set(this.topicWatches);
+    const ids = new Set(this.topicWatches.keys());
     for (const conn of this.clients) for (const id of conn.subscriptions) ids.add(id);
     const sessions = [...ids].sort().flatMap(id => {
       const s = this.db.getSession(id);
@@ -486,13 +486,18 @@ export class Hub {
     });
   }
 
-  watchTopic(sessionId: string, active: boolean): void {
+  watchTopic(sessionId: string, active: boolean, scope = 'default'): void {
     const deviceId = this.db.getSession(sessionId)?.deviceId;
     if (active && deviceId) {
-      this.topicWatches.add(sessionId);
+      const scopes = this.topicWatches.get(sessionId) ?? new Set<string>();
+      scopes.add(scope);
+      this.topicWatches.set(sessionId, scopes);
       const inputs = this.nodes.get(deviceId)?.live.get(sessionId)?.inputs;
       if (inputs?.length) this.notify({ id: sessionId, cause: 'update', inputs });
     } else {
+      const scopes = this.topicWatches.get(sessionId);
+      scopes?.delete(scope);
+      if (scopes?.size) return;
       this.topicWatches.delete(sessionId);
       this.releaseHistory(sessionId);
     }
