@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const DEFAULT_HUB = 'ws://127.0.0.1:8700';
-export const nodeAdapterNames = ['dsh', 'codex', 'claude-code', 'hermes', 'antigravity'] as const;
+export const nodeAdapterNames = ['dsh', 'codex', 'claude-code', 'hermes', 'antigravity', 'doubao-work'] as const;
 export type NodeAdapterName = typeof nodeAdapterNames[number];
 export const nodeSettingsFile = 'node-settings.json';
 

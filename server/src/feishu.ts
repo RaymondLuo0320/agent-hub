@@ -599,6 +599,7 @@ export function sessionTopicCard(session: SessionMeta, device: string, status: s
     field(`${plain(device, 100)} | ${agentName(session.agent, true)} | ${status}`),
     field(`项目：${plain(session.cwd.split(/[\\/]/).filter(Boolean).at(-1) || session.cwd || '未命名', 120)}`),
     field(room ? (readOnly ? '只读会话，可查看最近对话。' : '在本卡片话题内直接发消息即可续聊。发送 /群状态 检查连接，未开通群消息权限时请先 @机器人。')
+      : !readOnly && session.agent === 'doubao-work' ? '请在话题中发送文字。续聊会切换到这台电脑的豆包工作窗口。'
       : !readOnly ? '请在本卡片的话题中回复。'
       : session.agent === 'codex' && session.controls?.codexHandoff ? '释放桌面端的会话后，点击接续原会话。'
         : session.agent === 'codex' && session.controls?.model ? '请先在话题中选择模型与推理强度，再发送消息。'

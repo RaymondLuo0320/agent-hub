@@ -50,6 +50,7 @@ I usually start with **`/devices`**.
 | Codex | Open or create sessions and continue between Feishu and your computer. | If the desktop app holds the session, you need its local bridge. Wait for the current task to finish before retrying. You don't need to fork the conversation. |
 | Claude Code | Resume or create a session in its project directory using the local CLI. | Sign in first and exit any terminal writing to the same session. |
 | Antigravity | Send text to existing desktop app sessions with the [Sidecar](docs/SETUP.en.md#antigravity). | Tested on Windows. The standalone IDE and sessions with an offline bridge are read-only. No creation, stop, attachments, or model switching yet. |
+| [Doubao Work](docs/SETUP.en.md#doubao-work) | Browse and continue existing conversations from the Web or Feishu. | Experimental on Windows. The official CLI runs in the background. Desktop mode needs an unlocked foreground window. |
 | DSH | Connect the [local plugin or Linux API proxy](docs/SETUP.en.md#dsh). | Without a write connection, you can only view sessions. |
 | Hermes | Resume eligible Linux CLI sessions and create sessions in compatible projects. | Other platforms, bots, and scheduled tasks are read-only. |
 

@@ -26,6 +26,10 @@ export class CodexHandoffRejected extends Error {
   static readonly code = 'codexHandoffRejected';
 }
 
+export class DoubaoDeliveryError extends Error {
+  static readonly code = 'doubaoDelivery';
+}
+
 export interface SessionControls { send: boolean; stop: boolean; model: boolean; create?: boolean; codexHandoff?: boolean }
 
 /** A live prompt, separate from public transcript rows. The provider RPC id stays on the Node. */

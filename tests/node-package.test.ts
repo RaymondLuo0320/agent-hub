@@ -185,6 +185,7 @@ async function checkRelocatedPackage(t: TestContext, lite: boolean) {
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8')),
     { private: true, type: 'module', ...(lite ? { agenthubLite: true } : {}) });
   assert.deepEqual(fs.readdirSync(path.join(pkg, 'scripts')), ['check-hermes-live.mjs']);
+  assert.ok(fs.existsSync(path.join(pkg, 'agent', 'src', 'doubao-work-windows.cs')));
   assert.deepEqual(fs.readdirSync(path.join(pkg, 'antigravity-sidecar')).sort(), ['README.md', 'bridge.mjs', 'sidecar.json']);
   assert.deepEqual(fs.readdirSync(path.join(pkg, 'dsh-connector')).sort(),
     ['cordis.patch.yml', 'docs', 'icon.svg', 'index.js', 'locale', 'package.json']);
@@ -274,6 +275,11 @@ async function checkRelocatedPackage(t: TestContext, lite: boolean) {
   assert.deepEqual(fs.readFileSync(path.join(agDir, 'bridge.mjs')), fs.readFileSync(path.join(pkg, 'antigravity-sidecar', 'bridge.mjs')));
   const detected = JSON.parse(await check(['doctor', '--all'], 0));
   assert.equal(detected.agents.antigravity.sidecarConfigured, true);
+  assert.equal(detected.agents['doubao-work'].sessionsPresent, false);
+  if (process.platform === 'win32' && detected.agents['doubao-work'].compilerPresent) {
+    assert.equal(detected.agents['doubao-work'].bundled, true);
+    assert.ok(fs.existsSync(path.join(pkg, 'agent', 'bin', 'doubao-work.exe')));
+  }
   assert.deepEqual(detected.adapters, initial.adapters);
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\ag-${randomUUID()}` : path.join(os.tmpdir(), `ag-${randomUUID()}.sock`);
   const ipc = createIpcServer();

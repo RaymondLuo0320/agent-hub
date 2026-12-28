@@ -9,7 +9,7 @@ import { HubDB } from '../server/src/db.ts';
 import { configuredFeishu, feishuDispatcher, FeishuConnector, sessionResultCard, type FeishuConfig, type FeishuEvent, type FeishuTransport } from '../server/src/feishu.ts';
 import { FeishuDM } from '../server/src/feishu-dm.ts';
 import { FeishuTopics } from '../server/src/feishu-topics.ts';
-import { CodexHandoffRejected, type SessionMessage, type SessionMeta } from '../shared/types.ts';
+import { CodexHandoffRejected, DoubaoDeliveryError, type SessionMessage, type SessionMeta } from '../shared/types.ts';
 
 const cfg: FeishuConfig = {
   appId: 'cli_fixture', appSecret: 'fixture_secret', owner: 'ou_owner', tenant: 'tenant_fixture',
@@ -239,17 +239,21 @@ test('topics preserve distinct bindings, outbound jobs, and dedupe across restar
   assert.equal(createAttempts.length, 3, 'rebind reuses the original topic');
 });
 
-test('unconfirmed Antigravity sends prompt a desktop check and duplicate Feishu callbacks do not resend', async t => {
+for (const [agent, failure, expected] of [
+  ['antigravity', new Error('unconfirmed'), /未确认.*Antigravity.*原会话.*避免重复发送/],
+  ['doubao-work', new Error('unconfirmed'), /未确认.*豆包工作原会话.*避免重复发送/],
+  ['doubao-work', new DoubaoDeliveryError('输入框有草稿，消息未发送。'), /草稿.*未发送/],
+] as const) test(`${agent} reports ${failure.message} and duplicate Feishu callbacks do not resend`, async t => {
   const db = new HubDB(':memory:');
   t.after(() => db.db.close());
   const localId = `app:${randomUUID()}`;
   const id = `fixture:${localId}`;
-  db.upsertSession({ id, localId, deviceId: 'fixture', agent: 'antigravity', title: 'A', cwd: '/fixture',
+  db.upsertSession({ id, localId, deviceId: 'fixture', agent, title: 'A', cwd: '/fixture',
     status: 'idle', createdAt: time, updatedAt: time, lastSeq: 0, controls: { send: true, stop: false, model: false } });
   const root = 'om_antigravity';
   const thread = 'omt_antigravity';
   const replies: string[] = [];
-  const sendToSession = t.mock.fn(async () => { throw new Error('unconfirmed'); });
+  const sendToSession = t.mock.fn(async () => { throw failure; });
   const hub = { sendToSession, async stopSession() { assert.fail(); } };
   const transport: FeishuTransport = {
     async createRoot() { return { root, chat, thread }; },
@@ -265,7 +269,7 @@ test('unconfirmed Antigravity sends prompt a desktop check and duplicate Feishu 
   await topics.flush(time + 1000);
   assert.equal(sendToSession.mock.callCount(), 1);
   assert.equal(replies.length, 1);
-  assert.match(replies[0], /未确认.*Antigravity.*原会话.*避免重复发送/);
+  assert.match(replies[0], expected);
 });
 
 test('queued Claude text cannot be delivered to a replacement history with the same session ID', { timeout: 5_000 }, async t => {

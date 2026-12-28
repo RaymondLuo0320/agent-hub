@@ -204,23 +204,7 @@ export abstract class FileAdapter {
   readHistory(id: string, file: string, generation: string, options: HistoryReadOptions): HistoryPage {
     const entry = this.snapshot(id, file, 'history');
     if (!entry || entry.meta.generation !== generation) throw new Error('Session history changed; retry after the next scan');
-    const { beforeSeq, fromSeq, limit = 24 } = options;
-    const dialogue = entry.pending!.filter(m => (m.role === 'user' || m.role === 'assistant') && m.kind === m.role)
-      .map(publicMessage).filter(m => m !== null);
-    const matching = dialogue.filter(m => (beforeSeq === undefined || m.seq < beforeSeq) && (fromSeq === undefined || m.seq > fromSeq));
-    let messages: SessionMessage[];
-    if (fromSeq !== undefined) messages = matching.slice(0, limit);
-    else if (beforeSeq !== undefined) messages = matching.slice(-limit);
-    else {
-      let turns = 4, start = matching.length;
-      while (start > 0 && matching.length - start < Math.min(limit, 24)) {
-        if (matching[--start].role === 'user' && --turns === 0) break;
-      }
-      messages = matching.slice(start);
-    }
-    const hasMore = matching.length > messages.length;
-    const nextBeforeSeq = fromSeq === undefined && hasMore ? messages[0]?.seq : undefined;
-    return { messages, generation, throughSeq: entry.meta.lastSeq, hasMore, nextBeforeSeq };
+    return dialoguePage(entry.pending!, generation, entry.meta.lastSeq, options);
   }
 
   takeInputs(file: string): InputEvent[] {
@@ -236,6 +220,26 @@ export abstract class FileAdapter {
     if (entry) entry.results = undefined;
     return results;
   }
+}
+
+export function dialoguePage(rows: SessionMessage[], generation: string, throughSeq: number, options: HistoryReadOptions): HistoryPage {
+  const { beforeSeq, fromSeq, limit = 24 } = options;
+  const dialogue = rows.filter(m => (m.role === 'user' || m.role === 'assistant') && m.kind === m.role)
+    .map(publicMessage).filter(m => m !== null);
+  const matching = dialogue.filter(m => (beforeSeq === undefined || m.seq < beforeSeq) && (fromSeq === undefined || m.seq > fromSeq));
+  let messages: SessionMessage[];
+  if (fromSeq !== undefined) messages = matching.slice(0, limit);
+  else if (beforeSeq !== undefined) messages = matching.slice(-limit);
+  else {
+    let turns = 4, start = matching.length;
+    while (start > 0 && matching.length - start < Math.min(limit, 24)) {
+      if (matching[--start].role === 'user' && --turns === 0) break;
+    }
+    messages = matching.slice(start);
+  }
+  const hasMore = matching.length > messages.length;
+  const nextBeforeSeq = fromSeq === undefined && hasMore ? messages[0]?.seq : undefined;
+  return { messages, generation, throughSeq, hasMore, nextBeforeSeq };
 }
 
 export function publicText(content: unknown, blockType: string, userInput = false): string {

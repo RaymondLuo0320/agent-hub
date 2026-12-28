@@ -46,6 +46,7 @@ skills/agenthub-setup/SKILL.md，帮我安装个人 Agent Hub。
 | Codex | 选择已有会话或新建，在飞书和电脑间接续。在[话题卡片](docs/FEISHU.md#在原话题回答-codex)上回答问题和审批操作 | 桌面端持有会话时需要可用的本机桥接。桌面端独占的阻塞式请求仍需在桌面端处理 |
 | Claude Code | 用已登录的本机 CLI 在原项目目录续聊或新建 | 先退出正在使用同一会话的终端，避免两端同时写入 |
 | Antigravity | 打开已有桌面 App 会话，启用 [Sidecar](integration/antigravity-sidecar/README.md) 后可发文字 | 首版在 Windows App 验证。独立 IDE 或桥接离线时只读，暂不支持新建、停止、附件和切模型 |
+| [豆包工作](agent/package/README.md#豆包工作windows-实验性) | 在 Web 或飞书查看和续聊已有会话 | Windows 实验性。官方 CLI 支持后台续聊，桌面模式需要前台窗口 |
 | DSH | 接入本机连接插件，或使用支持 API Proxy 的 Linux 版本 | 未配置写入通道时只同步。见[设备端配置](agent/package/README.md#本机-agent) |
 | Hermes | 在 Linux 上续聊可恢复的 CLI 会话，兼容的项目可新建 | 机器人、定时任务等来源及其他平台只读 |
 

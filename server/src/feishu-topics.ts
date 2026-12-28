@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { exportBasename } from '../../shared/feishu-export.ts';
-import { CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, type CodexTurnSettings, OrcaWriterBusyError, publicMessage, type SessionMessage, type SessionMeta } from '../../shared/types.ts';
+import { CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, type CodexTurnSettings, DoubaoDeliveryError, OrcaWriterBusyError, publicMessage, type SessionMessage, type SessionMeta } from '../../shared/types.ts';
 import type { HubDB } from './db.ts';
 import { FeishuLegacyFrameError, NodeCommandNotDispatchedError, type Hub, type SessionChange } from './hub.ts';
 import { button, card, field, sessionResultCard, sessionTopicCard, type FeishuScope, type FeishuEvent, type FeishuTransport } from './feishu.ts';
@@ -1302,6 +1302,7 @@ export class FeishuTopics {
         : error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? error.message
         : session.originator === 'codex_work_desktop' ? '操作未确认。请先检查 Codex 原会话和排队消息，避免重复发送。'
         : session.agent === 'antigravity' ? '投递未确认。请先在 Antigravity 桌面端原会话核对，避免重复发送。'
+        : session.agent === 'doubao-work' ? (error instanceof DoubaoDeliveryError ? error.message : '投递未确认，请先在豆包工作原会话核对，避免重复发送。')
         : session.agent === 'hermes' ? `操作未确认。${hermesGuidance}` : '操作未确认；请先检查设备状态再重试。';
     }
     if (!isCurrent()) return;

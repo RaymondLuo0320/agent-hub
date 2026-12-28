@@ -179,7 +179,7 @@ DSH Web 服务。Node 每 10 秒更新会话读写状态。父会话在线且允
 `configure --adapters` 把选择写入 `node-settings.json`，配对、前台和后台都使用该文件。
 非空 `AGENTHUB_ADAPTERS` 环境变量优先；移除旧的服务环境覆盖后，配置文件才会生效。
 两者都未设置时仍默认启用 `dsh,codex`。支持的适配器名称为 `dsh`、`codex`、
-`claude-code`、`hermes`、`antigravity`。运行中的 Node 需正常重启才会采用新设置。
+`claude-code`、`hermes`、`antigravity`、`doubao-work`。运行中的 Node 需正常重启才会采用新设置。
 
 Antigravity 的 `doctor --all` 分别报告 App、独立 IDE 历史目录与 Sidecar 配置。只查看历史时，
 在原适配器列表追加 `antigravity` 即可。要从飞书向桌面 App 原会话发送文字，执行
@@ -233,6 +233,49 @@ Hub 与 Node 的路由、原话题双向文件，以及重复投递、Node 重�
 CLI 默认位于 `~/.local/bin/claude`（Windows 为 `~/.local/bin/claude.exe`），需在同一账号
 下登录。其他安装位置可通过 `AGENTHUB_CLAUDE_BIN` 指定可执行文件的绝对路径。
 新建或打开话题时不会启动 CLI；第一条消息才启动 CLI。Node 同一会话一次只接受一轮，不支持远程停止或切换模型。
+
+### 豆包工作（Windows 实验性）
+
+更新 Hub 和设备端，沿用原设备配对。两种方式都支持从 Web 或飞书向已有会话发文字。保留原来的适配器，追加 `doubao-work`。
+
+#### 用官方 CLI 后台续聊（推荐）
+
+使用 [官方 Doubao CLI](https://www.npmjs.com/package/@bytedance/doubao-cli) 和豆包工作登录同一账号。Windows 已验证版本为 2.42.1。先运行 `doubao login`，用 `doubao --list --json` 确认测试会话可见。企业身份与个人身份的会话范围可能不同。配置时使用实际的 `doubao.exe` 绝对路径。示例假设原设备使用 DSH 和 Codex。
+
+```powershell
+node agenthub.mjs configure --adapters dsh,codex,doubao-work --doubao-cli "C:\Tools\Doubao\doubao.exe"
+node agenthub.mjs doctor --all
+```
+
+确认 `mode` 为 `cli`，`cliFound` 和 `accountMatches` 均为 `true`，再重启设备端。在 Web 的“豆包工作 → 豆包 CLI”或飞书的 `/最近` 查找会话。
+
+- 目录来自 `--list --all`，包括同一账号下 CLI 可见的个人会话。打开或关注会话时才用 `--export` 获取问答。时间来自 CLI 的会话时间。
+- 文字通过标准输入交给 `--resume`，无需切换桌面窗口。CLI 使用设备配置目录下的 `doubao-work` 作为工作目录，不自动继承桌面上的工作目录。需交互审批的任务可能无法在后台完成。
+- 配置时记录登录身份的摘要。主动切换 CLI 账号后，用上述配置命令重新绑定。CLI 不可用时不会自动改用桌面。遇到投递未确认，请先查看原会话，避免重复发送。
+
+#### 使用 Windows 桌面窗口
+
+未配置 CLI 时使用此模式。从 CLI 切回桌面可运行 `node agenthub.mjs configure --doubao-cli off` 后重启设备端。用运行豆包工作的 Windows 账号在“本地电脑”模式发起独立测试对话。运行 `node agenthub.mjs doctor --all`，查看 `agents["doubao-work"]`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `sessionsPresent` | 找到了本地任务目录 |
+| `appRunning` | 发现了豆包工作进程 |
+| `compilerPresent` | 找到了 Windows 自带的 .NET Framework 编译器和所需组件 |
+| `bundled` | 安装包内有预编译的桌面组件，可直接使用 |
+
+将 `doubao-work` 追加到当前适配器列表。下面的示例适用于原先只启用 DSH 和 Codex 的设备。配置命令会替换整份列表，请保留你的其他适配器。
+
+```powershell
+node agenthub.mjs configure --adapters dsh,codex,doubao-work
+```
+
+重启原设备端后，在 Web 选择“豆包工作 → 本地电脑”，或在飞书用 `/最近` 搜索首条提问。先查看最近对话，再在原话题里发送一句依赖上轮内容的测试文字，核对桌面端同一会话和返回的回复。
+
+- 默认读取上次使用的豆包工作配置目录下的 `.doubaowork\agent_mode\workspace\.sessions`，可用 `DOUBAO_WORK_SESSIONS_ROOT` 指定任务根目录。切换账号后重启设备端。标题取首条公开提问，时间按提问时间显示。只读取主代理的需求和可识别的纯文本答复，工具调用、子代理和云端独有的记录不计入历史。部分任务缺少最终答复。
+- 桌面续聊不需要豆包开放平台凭证。优先使用包内的 Windows 组件。缺少预编译组件时，Node 会尝试将其编译到配置目录的 `bin` 下。应用关闭或组件不可用时仍可读历史。诊断字段无法证明桌面已解锁或目标会话可操作。
+- 发送会把豆包工作切到前台。请保持桌面解锁，原会话已打开或侧栏可见，并在投递时避免操作键鼠。若 Windows 拒绝激活窗口，本次消息不会发送。可以先把豆包工作切到前台或最小化，再试一次。若已有草稿、定位不到会话或输入发生变化，先核对桌面。若投递未确认，请查看原会话后再决定是否重发。设备端不会自动重发。
+- 支持已有会话的文字续聊。暂不支持新建、停止、附件或模型切换。桌面版更新可能改变界面或日志格式。
 
 ## 飞书文件
 

@@ -1,6 +1,6 @@
 import type { SessionMeta } from '../../shared/types.ts';
 
-export const isWritableAgent = (agent: string) => agent === 'codex' || agent === 'dsh' || agent === 'antigravity';
+export const isWritableAgent = (agent: string) => agent === 'codex' || agent === 'dsh' || agent === 'antigravity' || agent === 'doubao-work';
 // These agents have no generic write controls, but individual sessions can support Feishu text.
 export const isHistoryOnlyAgent = (agent: string) => agent === 'claude-code' || agent === 'hermes';
 export const isKnownAgent = (agent: string) => isWritableAgent(agent) || isHistoryOnlyAgent(agent);
@@ -17,6 +17,7 @@ export function agentName(agent: string, legacySlugs = false) {
   if (agent === 'claude-code') return 'Claude Code';
   if (agent === 'hermes') return 'Hermes';
   if (agent === 'antigravity') return 'Antigravity';
+  if (agent === 'doubao-work') return '豆包工作';
   if (!legacySlugs && agent === 'codex') return 'Codex';
   if (!legacySlugs && agent === 'dsh') return 'DSH';
   return agent;

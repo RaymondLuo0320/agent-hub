@@ -103,6 +103,7 @@ node agenthub.mjs doctor
 | `dsh` | 历史可见不等于可写。按设备端 `README.md` 配置本机 DSH 连接插件或适用的 Web 接口 |
 | `hermes` | Linux 已登录的 Hermes CLI 和可恢复的项目会话可用飞书续聊；其他平台或来源按只读处理 |
 | `antigravity` | App 和独立 IDE 可读取已有历史。仅 App 的本机 Sidecar 在线时可在原会话发文字；不支持新建、停止、附件或切换模型 |
+| `doubao-work` | 官方 CLI 支持同账号下的已有会话后台续聊。未配置 CLI 时使用本地桌面窗口。详见设备包 README 的“豆包工作”小节 |
 
 **Antigravity 可选桥接：** 更新 Hub 和设备端，保留原有数据与设备身份。用 `doctor --all` 查看 `agents.antigravity`，`appHistoryPresent`、`ideHistoryPresent` 表示发现了相应的历史来源。只读用户只需选择适配器。例如，原先只用 Codex 的设备要增加 App 续聊：
 

@@ -88,6 +88,18 @@ npm run build:node -- --lite [--out DIR]`);
     for (const file of ['shared/types.ts', 'shared/feishu-export.ts']) copy(file);
     copy('agent/src/peer-turn.mjs');
     copy('agent/src/peer-answer.mjs');
+    copy('agent/src/doubao-work-windows.cs');
+    // Build once on Windows so portable clients need not compile executables
+    // in their configuration directory. Cross-builds keep the source fallback.
+    if (process.platform === 'win32' && (!bundle || bundle.target.startsWith('win32-'))) {
+      const { prepareDoubaoDesktop } = await import('../agent/src/doubao-work-writer.ts');
+      try {
+        const helper = await prepareDoubaoDesktop(path.join(staging, 'agent'));
+        fs.renameSync(helper, path.join(staging, 'agent', 'bin', 'doubao-work.exe'));
+      } catch {
+        console.warn('Doubao Work helper not bundled. The device can compile it on first use.');
+      }
+    }
     copy('scripts/check-hermes-live.mjs');
     const ws = 'node_modules/ws';
     const wsFiles = ['package.json', 'index.js', 'wrapper.mjs', 'browser.js', 'lib', 'LICENSE'];

@@ -103,6 +103,14 @@ node agenthub.mjs run
 - **Claude Code (`claude-code`):** Sign in to the CLI and keep the original project directory available. Exit the local session before writing from Feishu. Wait for the turn to finish, then use `claude --resume` in that directory to return to it.
 - **Hermes (`hermes`):** Use a signed-in Linux CLI with a resumable session and a real working directory. Set `AGENTHUB_HERMES_BIN` to the executable's absolute path for a custom install. Stop writing in the local terminal before continuing in Feishu.
 
+### Doubao Work
+
+Add `doubao-work` to the existing adapter list and update the Hub and device package. Keep the same pairing. For background delivery, sign in to the [official Doubao CLI](https://www.npmjs.com/package/@bytedance/doubao-cli) with the same identity. Run `node agenthub.mjs configure --doubao-cli "C:\Tools\Doubao\doubao.exe"` with the actual executable path. Verify `accountMatches` in `doctor --all` and restart the device. The CLI indexes all visible titles, including personal chats. It exports history on demand and resumes the exact ID using stdin. The CLI working directory is `doubao-work` under the device configuration directory. A CLI error never triggers desktop delivery.
+
+For desktop mode, leave the CLI unconfigured or run `node agenthub.mjs configure --doubao-cli off` and restart. In the Chinese Windows client, start a test conversation in **本地电脑** (local computer) mode. Run `node agenthub.mjs doctor --all` to check for the task directory, running app, and .NET Framework compiler.
+
+The device client reads the main agent's local assignments and final text responses. Tool activity and subagent logs are omitted. History can be incomplete. The first prompt supplies the Hub title. Sending text uses Windows UI Automation and takes focus. Leave the desktop unlocked and the target session open or visible in the sidebar. If Windows blocks activation, bring Doubao Work to the front or minimize it and try again. Clear any drafts yourself before sending. Check the original conversation after an uncertain delivery. Remote creation, stopping, model selection, attachments, and cloud-only tasks are unsupported.
+
 ### Antigravity
 
 Select the `antigravity` adapter. History can be read without the bridge. For desktop app text replies, run `node agenthub.mjs configure --install-antigravity-sidecar` in the client directory. Restart the device client and enable **Agent Hub: Antigravity Bridge** in the app's **Automations**. `sidecarConfigured` only confirms that the configuration exists. Open an existing app session via `/recent` and verify it isn't marked `只读` (read-only).

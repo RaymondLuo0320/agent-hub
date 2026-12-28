@@ -475,7 +475,7 @@ export default function App() {
                           <span className="chevron">{isCollapsed(`${g.deviceId}:${a.agent}:${p.cwd}`) ? '▸' : '▾'}</span>
                           <span className="project-icon">📁</span>
                           <span className="row-label">{p.projectName}</span>
-                          {!p.canCreate && <span className="row-meta">只读</span>}
+                          {!p.canCreate && <span className="row-meta">{p.sessions.some(s => !isReadOnly(s)) ? '可续聊' : '只读'}</span>}
                           <span className="row-count">{p.sessions.length}</span>
                         </button>
                         {p.canCreate && <button
@@ -535,7 +535,7 @@ export default function App() {
                 <h2>{active.title || active.localId}</h2>
                 <p>{agentLabel(active.agent)}{activeReadOnly ? ' · 只读' : ''} · {active.cwd}</p>
               </div>
-              {!isHistoryOnlyAgent(active.agent) && <button className="model-btn" disabled={!activeOnline || active.agent !== 'dsh' || active.controls?.model === false} onClick={() => {
+              {!isHistoryOnlyAgent(active.agent) && active.agent !== 'doubao-work' && <button className="model-btn" disabled={!activeOnline || active.agent !== 'dsh' || active.controls?.model === false} onClick={() => {
                 setPickerId(pickerId === active.id ? null : active.id);
                 if (modelCatalog?.id !== active.id) fetchModelCatalog(active.deviceId, active.agent)
                   .then(catalog => setModelCatalog({ id: active.id, catalog })).catch(console.error);
@@ -612,7 +612,7 @@ export default function App() {
               <textarea
                 value={input}
                 disabled={!canSend}
-                placeholder={canSend ? '继续这个会话…' : !connected ? '正在连接 Hub…' : '设备离线'}
+                placeholder={canSend ? (active.agent === 'doubao-work' && active.cwd === '本地电脑' ? '发送时会切换到豆包工作桌面窗口…' : '继续这个会话…') : !connected ? '正在连接 Hub…' : '设备离线'}
                 onChange={e => { const text = e.target.value; setDrafts(prev => new Map(prev).set(active.id, text)); }}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onSend(); }
@@ -633,10 +633,10 @@ export default function App() {
 }
 
 function agentIcon(agent: string): string {
-  return { dsh: '🐋', codex: '🤖', 'codex-cli': '🖥️', 'claude-code': '🟣', antigravity: '🚀' }[agent] ?? '🧩';
+  return { dsh: '🐋', codex: '🤖', 'codex-cli': '🖥️', 'claude-code': '🟣', antigravity: '🚀', 'doubao-work': '🫛' }[agent] ?? '🧩';
 }
 function agentLabel(agent: string): string {
-  return { dsh: 'DSH', codex: 'Codex 桌面版', 'codex-cli': 'Codex CLI', 'claude-code': 'Claude Code', hermes: 'Hermes', antigravity: 'Antigravity' }[agent] ?? agent;
+  return { dsh: 'DSH', codex: 'Codex 桌面版', 'codex-cli': 'Codex CLI', 'claude-code': 'Claude Code', hermes: 'Hermes', antigravity: 'Antigravity', 'doubao-work': '豆包工作' }[agent] ?? agent;
 }
 function isHistoryOnlyAgent(agent: string): boolean {
   return agent === 'claude-code' || agent === 'hermes';

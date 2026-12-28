@@ -15,6 +15,9 @@ import { hermesStateFile } from './agent/src/hermes-adapter.ts';
 import { hermesCliAvailable } from './agent/src/hermes-writers.ts';
 import { antigravityAppHome, antigravityBrainRoot, antigravityIdeHome, antigravitySummariesDb } from './agent/src/antigravity-adapter.ts';
 import { antigravitySidecarConfigPath } from './agent/src/antigravity-bridge.ts';
+import { doubaoWorkRoot } from './agent/src/doubao-work-adapter.ts';
+import { doubaoDesktopStatus } from './agent/src/doubao-work-writer.ts';
+import { configureDoubaoCli } from './agent/src/doubao-work-cli.ts';
 import { feishuExportRoot, realFeishuDirectory } from './agent/src/feishu-export.ts';
 
 export { nodeConfigDirectory } from './agent/src/node-config.ts';
@@ -65,6 +68,7 @@ export function configure(directory, args) {
       args,
       options: {
         adapters: { type: 'string' },
+        'doubao-cli': { type: 'string' },
         'dsh-bridge': { type: 'string' },
         'dsh-apiproxy': { type: 'string' },
         'enable-feishu-exports': { type: 'boolean' },
@@ -76,13 +80,14 @@ export function configure(directory, args) {
 
   const {
     adapters,
+    'doubao-cli': doubaoCli,
     'dsh-bridge': bridge,
     'dsh-apiproxy': proxy,
     'enable-feishu-exports': exports,
     'install-antigravity-sidecar': installAgSidecar,
     'uninstall-antigravity-sidecar': uninstallAgSidecar,
   } = values;
-  if (adapters === undefined && bridge === undefined && proxy === undefined && !exports && !installAgSidecar && !uninstallAgSidecar) {
+  if (adapters === undefined && doubaoCli === undefined && bridge === undefined && proxy === undefined && !exports && !installAgSidecar && !uninstallAgSidecar) {
     throw new Error('Specify at least one setting to configure. Run agenthub.mjs help for usage.');
   }
   if (bridge !== undefined && proxy !== undefined) throw new Error('Select one DSH connection mode.');
@@ -95,6 +100,11 @@ export function configure(directory, args) {
       throw new Error(`Specify a comma-separated subset of: ${nodeAdapterNames.join(', ')}.`);
     }
     settings = { ...readLocalSettings(directory, nodeSettingsFile), adapters: names };
+  }
+  if (doubaoCli !== undefined) {
+    settings ??= readLocalSettings(directory, nodeSettingsFile);
+    if (doubaoCli === 'off') delete settings.doubaoCli;
+    else settings.doubaoCli = configureDoubaoCli(path.resolve(doubaoCli));
   }
   if (bridge !== undefined || proxy !== undefined) {
     dsh = readLocalSettings(directory, 'dsh.json');
@@ -189,6 +199,14 @@ export async function doctor(directory, all = false) {
       const stateFilePresent = present(hermesStateFile());
       const cliFound = hermesCliAvailable();
       agents.hermes = { stateFilePresent, cliFound, mode: stateFilePresent && cliFound ? 'existing-cli-feishu-text' : 'read-only' };
+    }
+    else if (name === 'doubao-work') {
+      const cli = readLocalSettings(directory, nodeSettingsFile).doubaoCli;
+      if (cli) {
+        let accountMatches = false;
+        try { accountMatches = configureDoubaoCli(cli.executable).account === cli.account; } catch { /* Report below. */ }
+        agents[name] = { mode: 'cli', cliFound: fs.existsSync(cli.executable), accountMatches };
+      } else agents[name] = { mode: 'desktop', sessionsPresent: present(doubaoWorkRoot(), true), ...await doubaoDesktopStatus() };
     }
     else if (name === 'antigravity') {
       const appHistoryPresent = present(antigravitySummariesDb(antigravityAppHome())) || present(antigravityBrainRoot(antigravityAppHome()), true);

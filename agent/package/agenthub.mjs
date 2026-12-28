@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { manageService } from './service.mjs';
 
 const usage = `Usage: node agenthub.mjs <command> [--config-dir DIR]
-  configure [--adapters LIST] [--dsh-bridge URL | --dsh-apiproxy URL] [--enable-feishu-exports] [--install-antigravity-sidecar | --uninstall-antigravity-sidecar]
+  configure [--adapters LIST] [--doubao-cli EXE|off] [--dsh-bridge URL | --dsh-apiproxy URL] [--enable-feishu-exports] [--install-antigravity-sidecar | --uninstall-antigravity-sidecar]
   peer-init --as PEER [--owner OWNER] --agent claude-code|codex --cwd DIR [--pages] [--session ID | --per-case] [--model ID] [--project NAME] [--service NAME] [--address HOST:PORT ...] [--description TEXT] [--environment NAME] [--role ROLE] [--alias NAME] [--context TEXT]
   doctor [--all]
   codex-writer NATIVE_THREAD_ID     (one local writer check, no messages)

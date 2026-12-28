@@ -261,7 +261,8 @@ export class FeishuDM {
       op: 'create', project, label: '在此设备和项目新建会话',
       ...(project.agent === 'hermes' && { localId: hermesLocalId() }),
     });
-    const resumeOnly = project.agent === 'hermes' && this.hub.canResumeHermes?.(project.deviceId, project.cwd);
+    const resumeOnly = project.agent === 'hermes' && this.hub.canResumeHermes?.(project.deviceId, project.cwd)
+      || project.agent === 'doubao-work' && this.db.projectHasSendableSession(project.deviceId, project.agent, project.cwd);
     const summary = writable ? project.cwd : `${project.cwd}\n${resumeOnly ? '可续聊 · 请选择支持续聊的已有会话。' : '只读 · 可打开已有会话。'}`;
     return { title: projectName(project.cwd), summary,
       choices: [...choices, ...this.navigation(page, sessions.length > limit)] };

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
-import { envelope, CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, OrcaWriterBusyError, publicMessage, type Envelope, type HelloPayload, type HistoryPage, type HistoryReadOptions,
+import { envelope, CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, DoubaoDeliveryError, OrcaWriterBusyError, publicMessage, type Envelope, type HelloPayload, type HistoryPage, type HistoryReadOptions,
   type NodeHermesCreatePayload, type NodeHermesCreateResult, type SessionMeta, type SessionMessage, type SessionTurnResult } from '../../shared/types.ts';
 import { DshAdapter } from './dsh-adapter.ts';
 import { CodexAdapter } from './codex-adapter.ts';
@@ -15,6 +15,9 @@ import { HermesAdapter, type HermesTarget } from './hermes-adapter.ts';
 import { HermesWriters, type HermesReceipt } from './hermes-writers.ts';
 import { AntigravityAdapter, parseAntigravityLocalId } from './antigravity-adapter.ts';
 import { AntigravityBridgeServer, antigravityBridgeEndpoint } from './antigravity-bridge.ts';
+import { DoubaoWorkAdapter } from './doubao-work-adapter.ts';
+import { DoubaoWorkWriter } from './doubao-work-writer.ts';
+import { DoubaoCliAdapter, type DoubaoCliConfig } from './doubao-work-cli.ts';
 import { DshHttpClient } from './dsh-http.ts';
 import { DshApiProxyClient } from './dsh-apiproxy.ts';
 import { getCodexAppServer } from './codex-app-server.ts';
@@ -27,7 +30,7 @@ import { feishuExportRoot, isFeishuFileAgent, openFeishuExport, prepareFeishuExp
 import { openFeishuImport, writeFeishuImport } from './feishu-import.ts';
 import { FeishuTransfers } from './feishu-transfers.ts';
 import { loadPeers, PeerInbox } from './peer-inbox.ts';
-import { adapterSelection, loadDshConfig, loadNode, nodeConfigDirectory, type NodeAdapterName, type NodeOptions } from './node-config.ts';
+import { adapterSelection, loadDshConfig, loadNode, nodeConfigDirectory, nodeSettingsFile, readLocalSettings, type NodeAdapterName, type NodeOptions } from './node-config.ts';
 
 const POLL_INTERVAL = Number(process.env.AGENTHUB_POLL_MS ?? 3000);
 // Default receive limit of the WebSocket server used by legacy Hub versions.
@@ -54,6 +57,7 @@ const adapterFactories: Record<NodeAdapterName, () => Adapter> = {
   'claude-code': () => new ClaudeAdapter(),
   hermes: () => new HermesAdapter(),
   antigravity: () => new AntigravityAdapter(),
+  'doubao-work': () => new DoubaoWorkAdapter(),
 };
 
 function historyOptions(payload: HistoryReadOptions): HistoryReadOptions {
@@ -73,7 +77,11 @@ export async function main(options: NodeOptions = {}) {
     console.warn(`[node] ${message}`);
   }
   const adapterNames = selection.names;
-  const adapters = adapterNames.map(name => adapterFactories[name]());
+  const configDirectory = nodeConfigDirectory(options.configDir);
+  const cliConfig = adapterNames.includes('doubao-work')
+    ? readLocalSettings(configDirectory, nodeSettingsFile).doubaoCli as DoubaoCliConfig | undefined : undefined;
+  const doubaoCli = cliConfig && new DoubaoCliAdapter(cliConfig, configDirectory);
+  const adapters: Adapter[] = adapterNames.map(name => name === 'doubao-work' && doubaoCli ? doubaoCli : adapterFactories[name]());
   const hasCodex = adapterNames.includes('codex');
   const hasDsh = adapterNames.includes('dsh');
   const hasAntigravity = adapterNames.includes('antigravity');
@@ -98,6 +106,8 @@ export async function main(options: NodeOptions = {}) {
   } catch { /* An unavailable checkpoint can be rebuilt from the local files. */ }
   const claudeWriters = claude ? new ClaudeWriters(directory, cfg.deviceId) : undefined;
   const hermesWriters = hermes ? new HermesWriters(directory, cfg.deviceId) : undefined;
+  const doubao = doubaoCli ?? (adapterNames.includes('doubao-work') ? new DoubaoWorkWriter(directory) : undefined);
+  if (doubao instanceof DoubaoWorkWriter) await doubao.refresh();
   for (const owner of claudeWriters?.entries() ?? []) {
     if (owner.phase === 'pending') claude!.seedGeneration(owner.id, owner.generation);
   }
@@ -230,6 +240,8 @@ export async function main(options: NodeOptions = {}) {
       lastUpserts.clear();
       lastStates.clear();
       sync(true);
+      // Start the asynchronous CLI scan after the initial local file scan.
+      if (doubaoCli) void doubaoCli.refresh().then(() => sync(false, undefined, doubaoCli.name));
       for (const [key, generation] of provisional) {
         if (!key.startsWith('claude-code:')) updateMeta(knownSessions.get(key)!, generation, true);
       }
@@ -288,6 +300,10 @@ export async function main(options: NodeOptions = {}) {
             const session = lookup(p.sessionId, p.agent);
             const key = `${session.agent}:${session.localId}`;
             const adapter = adapters.find(a => a.name === session.agent)!;
+            if (adapter === doubaoCli) {
+              await doubaoCli.open(session.localId);
+              sync(false, new Set([key]), doubaoCli.name);
+            }
             const row = syncedFiles.get(key);
             if (adapter === hermes && deferHermesHistory()) reply(hermes.readConfirmedHistory(session.localId, options));
             else if (row) reply(adapter.readHistory(session.localId, row.file, row.generation!, options));
@@ -446,6 +462,14 @@ export async function main(options: NodeOptions = {}) {
             } else if (session.agent === 'antigravity' && antigravityBridge) {
               await antigravityBridge.send(session, msg.id, p.text, beforeSend);
               reply({ delivery: 'accepted' });
+            } else if (session.agent === 'doubao-work' && doubao) {
+              const row = syncedFiles.get(`doubao-work:${session.localId}`);
+              if (!row) throw new DoubaoDeliveryError('未找到豆包工作原会话，消息未发送。');
+              if (doubao instanceof DoubaoCliAdapter) {
+                const key = 'doubao-work:' + session.localId;
+                await doubao.send(row, p.text, () => sync(false, new Set([key]), doubao.name));
+              } else await doubao.send(row, p.text);
+              reply({ delivery: 'accepted' });
             } else if (session.agent === 'claude-code' && claudeWriters) {
               const id = session.localId;
               const key = `claude-code:${id}`;
@@ -577,6 +601,7 @@ export async function main(options: NodeOptions = {}) {
           for: msg.id, error: (err as Error).message, ...(err instanceof OrcaWriterBusyError && { code: OrcaWriterBusyError.code }),
           ...(err instanceof CodexSettingsRejected && { code: CodexSettingsRejected.code }),
           ...(err instanceof CodexHandoffRejected && { code: CodexHandoffRejected.code }),
+          ...(err instanceof DoubaoDeliveryError && { code: DoubaoDeliveryError.code }),
         }, 'error')));
       }
     });
@@ -993,12 +1018,16 @@ export async function main(options: NodeOptions = {}) {
           if (!s.controls.send) codexWriters.prompts.clearAsync(s.localId);
         } else if (s.agent === 'antigravity') {
           s.controls = antigravityControls(s.localId);
+        } else if (s.agent === 'doubao-work') {
+          s.controls = { send: !!doubao?.available, stop: false, model: false };
         } else if (s.agent !== 'dsh') s.controls = { send: false, stop: false, model: false };
         const { file, files, revision, historyRevision, segments, generation, ...meta } = s;
         if (!generation) continue;
         const previousGeneration = prev?.generation ?? provisional.get(key);
         const unattributed = adapter === hermes && hermesWriters!.unattributed(s.localId);
-        const baseline = full || previousGeneration !== generation || hermesResync.has(key) || hermesBoundaries?.has(key) ||
+        const baseline = full || previousGeneration !== generation ||
+          (adapter === doubaoCli && prev?.revision === 'index' && revision !== 'index') ||
+          hermesResync.has(key) || hermesBoundaries?.has(key) ||
           unattributed && revision !== prev?.revision;
         try {
           if (baseline || !liveWatches.has(key)) {
@@ -1048,6 +1077,8 @@ export async function main(options: NodeOptions = {}) {
   }
   setInterval(() => {
     if (!connected) return;
+    if (doubaoCli) void doubaoCli.refresh(id => liveWatches.has('doubao-work:' + id));
+    else void doubao?.refresh();
     sync();
     try {
       const current = peerVersion();

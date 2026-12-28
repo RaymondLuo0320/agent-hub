@@ -52,6 +52,8 @@ node agenthub.mjs run
 
 发现 `agents.antigravity` 时看 `appHistoryPresent` 和 `ideHistoryPresent` 的实际值，不要仅凭字段存在判断已安装。询问用户是只看历史还是要在 App 原会话续聊。保留已选适配器，追加 `antigravity`。仅查看历史无需安装 Sidecar，独立 IDE 仍只读。
 
+豆包工作使用 `doubao-work`。保留原适配器。优先用官方 CLI，确认账号一致并说明会索引 CLI 可见的所有会话标题。通过 `configure --doubao-cli <doubao.exe 绝对路径>` 绑定，检查 `doctor --all` 中的 `accountMatches`。未配置 CLI 时使用 Windows 桌面模式，检查 `sessionsPresent`、`appRunning` 和 `bundled` 或 `compilerPresent`。桌面模式会占用前台窗口。使用独立测试会话核对上下文和回复。
+
 需要续聊时按 INSTALL 第 4 步配置，提醒用户在 App 的 Automations 启用桥接。`sidecarConfigured` 仅说明已写入配置，不代表在线。用已有的非业务 App 会话验证飞书和桌面各收到一次回复、原 ID 不变；投递未确认先核对桌面，不重发、不另建会话。
 
 ## 给设备起昵称

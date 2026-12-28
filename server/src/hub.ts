@@ -6,7 +6,7 @@ import type { Server } from 'node:http';
 import { HubDB, publicMessage } from './db.ts';
 import { allowedHost } from './http.ts';
 import { cachedHistory, recentLimit, recentTurns, validHistoryOptions, type HubHistoryPage } from './history.ts';
-import { envelope, CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, type CodexModel, type CodexTurnSettings, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
+import { envelope, CodexHandoffRejected, CodexSettingsRejected, codexSettingValue, type CodexModel, type CodexTurnSettings, DoubaoDeliveryError, OrcaWriterBusyError, type Envelope, type HistoryPage, type HistoryReadOptions, type LiveState, type SessionAppendPayload,
   type NodeClaudeFinishedPayload, type NodeHermesFinishedPayload, type SessionMessage, type SessionMeta, type SessionStatus,
   type SessionTurnResult, type PeerBinding, type SessionInput } from '../../shared/types.ts';
 import { exportBasename, FEISHU_CHUNK_BYTES } from '../../shared/feishu-export.ts';
@@ -292,7 +292,7 @@ export class Hub {
         }
         const replacementId = p.replace === true ? (local ? this.db.resolveNodeSession(deviceId, local, agent) : msgs[0]?.sessionId) : undefined;
         if (p.replace === true && (!replacementId || msgs.some(m => m.sessionId !== replacementId))) break;
-        const resultId = p.replace !== true && local && (agent === 'codex' || agent === 'dsh' || agent === 'antigravity')
+        const resultId = p.replace !== true && local && agent && isWritableAgent(agent)
           ? this.db.resolveNodeSession(deviceId, local, agent) : undefined;
         const results = resultId && Array.isArray(p.results) && Number.isSafeInteger(p.lastSeq)
           ? (p.results as (SessionTurnResult | null)[]).filter((r): r is SessionTurnResult => !!r
@@ -667,6 +667,9 @@ export class Hub {
     const pending = this.pendingRpc.get(payload?.for);
     if (!pending || pending.ws !== this.nodes.get(deviceId)?.ws) return;
     if (msg.name === 'error' && payload.code === OrcaWriterBusyError.code) pending.reject(new OrcaWriterBusyError());
+    else if (msg.name === 'error' && payload.code === DoubaoDeliveryError.code) {
+      pending.reject(new DoubaoDeliveryError(String(payload.error ?? '豆包工作投递未确认').slice(0, 180)));
+    }
     else if (msg.name === 'error' && payload.code === CodexHandoffRejected.code) {
       pending.reject(new CodexHandoffRejected(String(payload.error ?? '设备拒绝交接').slice(0, 180)));
     }
