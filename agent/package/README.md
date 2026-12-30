@@ -16,6 +16,10 @@
 
 先查看 Codex Desktop 原会话。输入框已恢复就直接继续；仅在仍提示占用且有“重试”按钮时，才在原应用释放后点它。
 
+macOS 后台服务默认通过本机 Codex CLI 的 `thread/queue/add` 向原桌面会话排队。请保持桌面端打开原会话，确认服务的 `PATH` 能找到支持原生队列的 `codex`。显式配置 `CODEX_APP_TOOLS_PIPE_PATH` 或 `CODEX_USE_DAEMON=1` 时不启用此路径。若桌面日志出现 `untrusted-process-ancestry`，说明桌面端拒绝了调用进程，仅发现套接字无法确认写入权限。
+
+「已排入」仅表示收到匹配的队列回执。任务由桌面端执行，停止和审批仍在桌面端操作。如果没有收到确认，先核对原会话和队列，避免重复发送。已释放的会话仍可用 `/接续原会话` 显式交接。
+
 Orca 来源的会话遇到写入冲突时，设备端会检查本机 Codex Desktop 是否已加载原生 ID 对应的线程。确认已加载后，消息通过桌面端发送一次，保留原来的飞书话题绑定。不会按标题找会话、创建分支或在发送超时后自动重发。
 
 在该会话所在机器上用 `node agenthub.mjs codex-writer NATIVE_THREAD_ID` 检查一次原生线程（不是 Orca Chat ID）。`busy` 表示检测到占用，可能就是已恢复的桌面端；`free` 表示此刻未检测到占用。`missing` 表示没有对应文件，`unknown` 表示未能检查，均不能确认写入权。Windows 使用 PowerShell，macOS/Linux 使用已安装的 Perl。此命令不读对话、不创建或清理文件、不发送消息，也不改变收件设置。不会识别占用者或保证后续写入成功。

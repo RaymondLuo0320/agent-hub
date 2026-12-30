@@ -476,6 +476,38 @@ async function topicFixture(t: TestContext, options: {
   return { id, session, db, downloadCalls, importCalls, sendCalls, replies, reactions, topics, dm, upsert, roots: () => roots };
 }
 
+test('Desktop queue receipts stay in the bound topic and duplicate Feishu events cannot resubmit', async t => {
+  const f = await topicFixture(t, { send: async () => 'queued' });
+  f.upsert({ ...f.session, originator: 'Codex Desktop', controls: { send: true, stop: false, model: false } });
+  const text = input('om_desktop', [], 'hello');
+  await f.dm.dispatch(text);
+  await f.dm.dispatch(text);
+  await f.topics.flush();
+  assert.deepEqual(f.sendCalls, [[f.id, 'hello', 'feishu']]);
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.replies[0][0], root);
+  assert.match(f.replies[0][1], /已排入.*原会话.*无需重发/);
+  assert.doesNotMatch(f.replies[0][1], /开始执行/);
+});
+
+test('uncertain Mac Desktop submissions tell the owner to check the original thread and queue', async t => {
+  const f = await topicFixture(t, { send: async () => { throw new Error('timeout'); } });
+  t.mock.method(f.db, 'listDevices', () => [{ id: f.session.deviceId, platform: 'darwin' }]);
+  f.upsert({ ...f.session, originator: 'Codex Desktop' });
+  for (const event of [input('om_lost', [], 'fixture'), input('om_lost_file')]) {
+    await f.dm.dispatch(event);
+    await f.dm.dispatch(event);
+    await f.topics.flush();
+  }
+  assert.equal(f.sendCalls.length, 2);
+  assert.equal(f.replies.length, 2);
+  for (const [target, text] of f.replies) {
+    assert.equal(target, root);
+    assert.match(text, /未确认.*原会话.*排队.*避免重复发送/);
+    assert.doesNotMatch(text, /已排入|再重试/);
+  }
+});
+
 test('Work receipts distinguish native queue and direct execution for text and attachments', async t => {
   let delivery: 'queued' | 'accepted' = 'queued';
   const f = await topicFixture(t, { send: async () => delivery });

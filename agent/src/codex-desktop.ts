@@ -111,6 +111,12 @@ export class CodexDesktopClient {
   close() { this.socket?.destroy(); this.socket = undefined; }
 }
 
+// launchd is outside Desktop's trusted process tree. A live app-tools
+// socket is not permission to use it. Keep explicit transports authoritative.
+export function useMacDesktopQueue(platform = process.platform, env = process.env): boolean {
+  return platform === 'darwin' && !env.CODEX_APP_TOOLS_PIPE_PATH && env.CODEX_USE_DAEMON !== '1';
+}
+
 export function codexDesktopPipePath(): string | undefined {
   const configured = process.env.CODEX_APP_TOOLS_PIPE_PATH;
   if (configured) {

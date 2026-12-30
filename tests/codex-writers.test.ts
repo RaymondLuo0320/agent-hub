@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as wait } from 'node:timers/promises';
 import { CodexAppServerClient, CodexRpcError } from '../agent/src/codex-app-server.ts';
 import { CodexWriters } from '../agent/src/codex-writers.ts';
-import { CodexDesktopClient } from '../agent/src/codex-desktop.ts';
+import { CodexDesktopClient, useMacDesktopQueue } from '../agent/src/codex-desktop.ts';
 import { OrcaWriterBusyError } from '../shared/types.ts';
 
 const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -296,7 +296,52 @@ test('busy Work queues once after revalidation, checks receipts and never drops 
   }
 });
 
-test('AgentHub falls back on pre-turn conflicts without probing; Orca needs Desktop confirmation', async () => {
+test('only macOS without an explicit app-tools or daemon transport uses the Desktop queue', () => {
+  assert.equal(useMacDesktopQueue('darwin', {}), true);
+  assert.equal(useMacDesktopQueue('darwin', { CODEX_APP_TOOLS_PIPE_PATH: 'explicit' }), false);
+  assert.equal(useMacDesktopQueue('darwin', { CODEX_USE_DAEMON: '1' }), false);
+  assert.equal(useMacDesktopQueue('win32', {}), false);
+  assert.equal(useMacDesktopQueue('linux', {}), false);
+});
+
+test('macOS queues once on the original Desktop thread without taking its writer or probing app-tools', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  t.mock.property(process, 'env', {});
+  const session = { ...one, originator: 'Codex Desktop' };
+  let checked = false;
+  const client = new Client((method, params) => {
+    assert.equal(method, 'thread/queue/add');
+    assert.equal(params.threadId, session.localId);
+    assert.equal(checked, true);
+    assert.deepEqual(params.input, [{ type: 'text', text: 'fixture' }]);
+    return { queuedSubmission: { id: uid(42), clientUserMessageId: params.clientUserMessageId } };
+  });
+  const writers = new CodexWriters(async () => client, () => assert.fail('unexpected pipe'), () => 'busy');
+  assert.equal(await writers.send(session, 'fixture', () => { checked = true; }, true), 'queued');
+  assert.equal(writers.canCancel(session.localId), false);
+  await assert.rejects(writers.send(session, 'stale', () => { throw new Error('changed'); }), /changed/);
+  await assert.rejects(writers.send(session, 'configured', undefined, true, { model: 'm', effort: 'high' }), /消息未发送/);
+  await assert.rejects(writers.send(session, 'handoff', undefined, true, undefined, true), /仍被占用/);
+  assert.deepEqual(client.methods(), ['thread/queue/add']);
+});
+
+test('macOS never replays an unconfirmed queue submission or switches to the pipe', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  t.mock.property(process, 'env', {});
+  const session = { ...one, originator: 'Codex Desktop' };
+  for (const result of [undefined, { id: uid(1), clientUserMessageId: 'wrong' }, new Error('EOF'), new Error('timeout')]) {
+    const client = new Client(() => {
+      if (result instanceof Error) throw result;
+      return { queuedSubmission: result };
+    });
+    const writers = new CodexWriters(async () => client, () => assert.fail('unexpected pipe'));
+    await assert.rejects(writers.send(session, 'fixture'), /回执|EOF|timeout/);
+    assert.deepEqual(client.methods(), ['thread/queue/add']);
+  }
+});
+
+test('AgentHub falls back on pre-turn conflicts without probing; Orca needs Desktop confirmation', async t => {
+  t.mock.property(process, 'env', { CODEX_APP_TOOLS_PIPE_PATH: 'explicit' });
   const delivered: string[][] = [];
   let err = activeWriter('thread/resume');
   let bridge = true, failDesktop = false;

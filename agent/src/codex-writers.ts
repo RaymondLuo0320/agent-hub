@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexHandoffRejected, CodexSettingsRejected, type CodexTurnSettings, OrcaWriterBusyError, type SessionMeta } from '../../shared/types.ts';
 import { CodexRpcError, type CodexAppServerClient } from './codex-app-server.ts';
-import type { CodexDesktopClient } from './codex-desktop.ts';
+import { useMacDesktopQueue, type CodexDesktopClient } from './codex-desktop.ts';
 import { CodexPrompts } from './codex-prompts.ts';
 import { codexWriterStatus } from './codex-writer-status.ts';
 
@@ -189,6 +189,14 @@ export class CodexWriters {
       if (work && !this.workEnabled) throw new Error('Codex 工作模式会话只读，请在桌面端续聊');
       if (session.originator === 'Codex Desktop' && !handoff) {
         if (settings) throw new CodexSettingsRejected('请在桌面端为此会话设置模型与推理强度。消息未发送。');
+        // Queue directly on the original Desktop thread. Never resume the
+        // writer implicitly or try a second transport after a submission.
+        if (useMacDesktopQueue()) {
+          const client = await this.client();
+          beforeSend?.();
+          await client.queueMessage(id, text);
+          return 'queued';
+        }
         const desktop = this.getDesktop();
         if (!desktop) throw new Error('未发现 Codex 桌面端本机连接');
         await desktop.sendMessage(id, text, beforeSend);

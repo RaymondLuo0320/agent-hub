@@ -51,6 +51,7 @@ const replayBurst = 4;
 const postOrder = 'COALESCE(queue_after,id),id';
 const statusNames = { running: '运行中', idle: '空闲', waiting_input: '等待输入', done: '完成', error: '失败' } as const;
 const outcomeNames = { success: '已完成', failure: '执行失败', cancellation: '已停止', unverifiable: '结果未确认' } as const;
+const codexQueueGuidance = '请先检查 Codex 原会话和排队消息，避免重复发送。';
 const hermesGuidance = '请先使用 /recent 确认正确的 Hermes 会话和对话记录，再决定是否重发。';
 const isHermesGuidanceCard = (elements: unknown) =>
   Array.isArray(elements) && elements.length === 2 && elements[0]?.text?.content === outcomeNames.unverifiable &&
@@ -1140,9 +1141,15 @@ export class FeishuTopics {
     }
   }
 
+  private macDesktop(session: SessionMeta) {
+    return session.agent === 'codex' && session.originator === 'Codex Desktop' &&
+      this.db.listDevices().some(d => d.id === session.deviceId && d.platform === 'darwin');
+  }
+
   private confirmDelivery(row: Topic, session: SessionMeta, delivery: 'accepted' | 'queued', eventId: string) {
     this.db.db.prepare("UPDATE feishu_topics SET receipt='',revision=revision+1 WHERE id=? AND receipt<>''").run(row.id);
-    if (session.agent === 'codex' && session.originator === 'codex_work_desktop') {
+    if (session.agent === 'codex' && (session.originator === 'codex_work_desktop' ||
+        (session.originator === 'Codex Desktop' && delivery === 'queued'))) {
       this.enqueue(row.id, delivery === 'queued'
         ? '消息已排入 Codex 原会话，等待桌面端执行。无需重发。'
         : 'Codex 已在原会话开始执行。', this.postKey(row, eventId));
@@ -1300,7 +1307,7 @@ export class FeishuTopics {
       receipt = error instanceof CodexHandoffRejected ? error.message + ' 消息未发送。'
         : handoff && error instanceof NodeCommandNotDispatchedError ? error.message
         : error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? error.message
-        : session.originator === 'codex_work_desktop' ? '操作未确认。请先检查 Codex 原会话和排队消息，避免重复发送。'
+        : session.originator === 'codex_work_desktop' || this.macDesktop(session) ? '操作未确认。' + codexQueueGuidance
         : session.agent === 'antigravity' ? '投递未确认。请先在 Antigravity 桌面端原会话核对，避免重复发送。'
         : session.agent === 'doubao-work' ? (error instanceof DoubaoDeliveryError ? error.message : '投递未确认，请先在豆包工作原会话核对，避免重复发送。')
         : session.agent === 'hermes' ? `操作未确认。${hermesGuidance}` : '操作未确认；请先检查设备状态再重试。';
@@ -1371,6 +1378,7 @@ export class FeishuTopics {
       if (isCurrent()) this.enqueue(row.id, sending
         ? error instanceof CodexHandoffRejected ? `附件已保存到设备，消息未发送。${error.message}`
           : error instanceof OrcaWriterBusyError || error instanceof CodexSettingsRejected ? `附件已保存到设备。${error.message}`
+          : this.macDesktop(original) ? '附件消息投递未确认。' + codexQueueGuidance
           : original.agent === 'hermes' ? `附件消息投递未确认。${hermesGuidance}`
           : '附件消息投递未确认；请先检查设备状态，再决定是否重试。'
         : error instanceof FeishuLegacyFrameError ? error.message

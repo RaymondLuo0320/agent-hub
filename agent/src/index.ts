@@ -22,7 +22,7 @@ import { DshHttpClient } from './dsh-http.ts';
 import { DshApiProxyClient } from './dsh-apiproxy.ts';
 import { getCodexAppServer } from './codex-app-server.ts';
 import { CodexWriters } from './codex-writers.ts';
-import { codexDesktopPipePath, getCodexDesktopClient } from './codex-desktop.ts';
+import { codexDesktopPipePath, getCodexDesktopClient, useMacDesktopQueue } from './codex-desktop.ts';
 import { codexCliAvailable } from './codex-cli.ts';
 import type { FileSession } from './adapter-projection.ts';
 import { feishuExportRoot, isFeishuFileAgent, openFeishuExport, prepareFeishuExportDirectory, readFeishuExport,
@@ -1035,7 +1035,7 @@ export async function main(options: NodeOptions = {}) {
           if (work && !codexWriters.workEnabled) {
             s.controls = { send: false, stop: false, model: false };
           } else s.controls = s.originator === 'Codex Desktop'
-            ? { send: !!desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId),
+            ? { send: !!desktop || (cli && useMacDesktopQueue()), stop: false, model: cli && !!codexAdapter?.createdHere(s.localId),
               codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }
             : { send: cli, stop: active, model: cli,
               ...((work || s.originator === 'agenthub') && { codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }) };
