@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -50,7 +50,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }});
   } else if (!method && id === requestId) {
     notify('serverRequest/resolved', {threadId, requestId});
+    if (id === 'request-one') {
+      requestId = 0;
+      return send({id:requestId, method:'mcpServer/elicitation/request', params:{
+        threadId, turnId:turn.id, serverName:'fixture', mode:'form', requestedSchema:{type:'object', properties:{}},
+        _meta:{codex_approval_kind:'mcp_tool_call', tool_name:'view_sample', tool_params:{record_id:'PRIVATE'}}
+      }});
+    }
+    if (threadId === '${existing}') return; // Simulate a long-running tool after the decision.
     notify('turn/completed', {threadId, turn:{...turn, status:'completed'}});
+  } else if (method === 'turn/interrupt') {
+    send({id, result:{}});
+    notify('turn/completed', {threadId, turn:{...turn, status:'interrupted'}});
   } else if (method === 'thread/unsubscribe') send({id, result:{status:'unsubscribed'}});
 });
 `;
@@ -81,11 +92,17 @@ test('Feishu choices answer Codex on the original stdio request for resumed and 
   await writeFile(cli, appServer, { mode: 0o755 });
   await writeFile(join(cwd, 'node.json'), JSON.stringify({ ...paired, deviceName: 'Input fixture', hub: `ws://127.0.0.1:${address.port}` }));
   await mkdir(join(cwd, 'sessions'));
-  await writeFile(join(cwd, 'sessions', `rollout-2026-01-01T00-00-00-${existing}.jsonl`),
-    JSON.stringify({ type: 'session_meta', payload: { id: existing, originator: 'agenthub', cwd } }) + '\n');
+  const rollout = join(cwd, 'sessions', `rollout-2026-01-01T00-00-00-${existing}.jsonl`);
+  const old = new Date(Date.now() - 120_000);
+  await writeFile(rollout, [
+    { type: 'session_meta', payload: { id: existing, originator: 'agenthub', cwd } },
+    { type: 'event_msg', timestamp: old.toISOString(), payload: { type: 'task_started' } },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  await utimes(rollout, old, old);
   const child = spawn(process.execPath, [fileURLToPath(new URL('../agent/src/index.ts', import.meta.url))], {
     cwd, stdio: 'ignore', env: { PATH: cwd, HOME: cwd, USERPROFILE: cwd, SystemRoot: process.env.SystemRoot,
-      CODEX_HOME: cwd, CODEX_APP_TOOLS_PIPE_PATH: 'disabled', AGENTHUB_NODE_CONFIG_DIR: cwd, AGENTHUB_ADAPTERS: 'codex' },
+      CODEX_HOME: cwd, CODEX_APP_TOOLS_PIPE_PATH: 'disabled', AGENTHUB_NODE_CONFIG_DIR: cwd, AGENTHUB_ADAPTERS: 'codex',
+      AGENTHUB_POLL_MS: '100' },
   });
   const closed = once(child, 'close');
   stopNode = async () => { child.kill(); await closed; };
@@ -118,6 +135,7 @@ test('Feishu choices answer Codex on the original stdio request for resumed and 
   const { deviceId } = paired;
   const rpc = () => readFileSync(join(cwd, 'rpc.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
   await waitFor('Codex discovery', () => !!db.getSession(`${deviceId}:${existing}`)?.controls?.send);
+  assert.equal(db.getSession(`${deviceId}:${existing}`)?.status, 'idle');
   for (const [i, id] of [existing, fresh].entries()) {
     if (id === fresh) await hub.createSession({ deviceId, agent: 'codex', cwd }, { source: 'feishu' });
     const session = `${deviceId}:${id}`;
@@ -125,22 +143,37 @@ test('Feishu choices answer Codex on the original stdio request for resumed and 
     await topics.flush();
     const root = topics.info(session).rootMessageId;
     assert.ok(root);
+    const index = cards.length;
     await dm.dispatch({ kind: 'text', chat, root, thread: `omt_${count}`, related: true, message: `om_prompt_${i}`,
       eventId: `message:om_prompt_${i}`, text: '导出' });
     assert.equal(rpc().findLast(m => m.method === 'turn/start')?.params.input[0].text, '导出');
-    await waitFor('in-topic question', () => cards.length > i);
-    const { card, message } = cards[i];
-    assert.equal(cards[i].root, root);
+    await waitFor('in-topic question', () => cards.length > index);
+    const { card, message } = cards[index];
+    assert.equal(cards[index].root, root);
     assert.match(JSON.stringify(card), /请选择导出格式/);
     const values = answerButtons(card);
     assert.ok(values[1]?.token);
-    const click = (suffix: string, value = values[1]) => {
+    const click = (suffix: string, value = values[1], target = message) => {
       const event = parseFeishuEvent(cfg, 'action', { app_id: cfg.appId, event_id: `click_${i}_${suffix}`,
-        operator: { open_id: cfg.owner }, context: { open_chat_id: chat, open_message_id: message }, action: { value } });
+        operator: { open_id: cfg.owner }, context: { open_chat_id: chat, open_message_id: target }, action: { value } });
       assert.ok(event);
       return dm.dispatch(event);
     };
     await Promise.all([click('submit'), click('submit'), click('repeat', values[0])]);
+    if (id === existing) {
+      await waitFor('MCP approval', () => cards.length > index + 1 && db.getSession(session)?.status === 'waiting_input');
+      const mcp = cards[index + 1];
+      assert.equal(mcp.root, root);
+      assert.match(JSON.stringify(mcp.card), /view_sample.*允许本次/);
+      assert.doesNotMatch(JSON.stringify(mcp.card), /PRIVATE/);
+      assert.equal(db.getSession(session)?.controls?.stop, true);
+      const allow = answerButtons(mcp.card)[0];
+      await click('approve', allow, mcp.message);
+      await click('duplicate', allow, mcp.message);
+      await waitFor('running despite stale rollout', () => db.getSession(session)?.status === 'running');
+      await hub.stopSession(session);
+      await waitFor('writer released', () => db.getSession(session)?.status === 'idle' && !db.getSession(session)?.controls?.stop);
+    }
     await waitFor('completed turn', () => rpc().some(m => m.method === 'thread/unsubscribe' && m.params.threadId === id));
     await click('stale');
     await topics.flush();
@@ -149,7 +182,10 @@ test('Feishu choices answer Codex on the original stdio request for resumed and 
   assert.deepEqual(calls.filter(m => m.method === 'thread/start' || m.method === 'thread/resume')
     .map(m => m.params.config['features.default_mode_request_user_input']), [true, true]);
   assert.deepEqual(calls.filter(m => m.method === 'turn/start').map(m => m.params.threadId), [existing, fresh]);
-  assert.deepEqual(calls.filter(m => !m.method), ['request-one', 0].map(id => ({
-    id, result: { answers: { format: { answers: ['JSON'] } } },
-  })));
+  const answer = { answers: { format: { answers: ['JSON'] } } };
+  assert.deepEqual(calls.filter(m => !m.method), [
+    { id: 'request-one', result: answer },
+    { id: 0, result: { action: 'accept', content: {}, _meta: null } },
+    { id: 0, result: answer },
+  ]);
 });

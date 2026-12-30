@@ -78,18 +78,26 @@ export class CodexDesktopClient {
     }, timeoutMs, beforeSend);
   }
 
-  async hasLoadedThread(threadId: string): Promise<boolean> {
+  async threadStatus(threadId: string): Promise<'idle' | 'running' | 'waiting_input' | undefined> {
     try {
       const result = await this.call(threadId, 'read_thread', { includeTurns: false }, 5000);
-      if (result?.success !== true) return false;
+      if (result?.success !== true) return;
       const item = result.contentItems?.find((entry: any) => entry.type === 'inputText');
       const thread = JSON.parse(item.text).thread;
-      return thread?.id === threadId && thread.hostId === 'local' &&
-        (thread.status?.type === 'idle' || thread.status?.type === 'active');
+      if (thread?.id !== threadId || thread.hostId !== 'local') return;
+      if (thread.status?.type === 'idle') return 'idle';
+      if (thread.status?.type !== 'active') return;
+      const flags = thread.status.activeFlags;
+      return Array.isArray(flags) && (flags.includes('waitingOnApproval') || flags.includes('waitingOnUserInput'))
+        ? 'waiting_input' : 'running';
     } catch {
       // No prompt was sent. A missing or unreadable status doesn't establish a handoff.
-      return false;
+      return;
     }
+  }
+
+  async hasLoadedThread(threadId: string): Promise<boolean> {
+    return (await this.threadStatus(threadId)) !== undefined;
   }
 
   async sendMessage(threadId: string, text: string, beforeSend?: () => void): Promise<void> {
@@ -119,8 +127,7 @@ export function codexDesktopPipePath(): string | undefined {
 
 let client: CodexDesktopClient | undefined;
 let clientPipe: string | undefined;
-export function getCodexDesktopClient(): CodexDesktopClient {
-  const pipe = codexDesktopPipePath();
+export function getCodexDesktopClient(pipe = codexDesktopPipePath()): CodexDesktopClient {
   if (!pipe) throw new Error('未发现 Codex 桌面端本机连接');
   if (!client || pipe !== clientPipe) {
     client?.close();

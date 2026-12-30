@@ -6,6 +6,13 @@ const ask = 'item/tool/requestUserInput';
 const command = 'item/commandExecution/requestApproval';
 const files = 'item/fileChange/requestApproval';
 const permissions = 'item/permissions/requestApproval';
+const elicitation = 'mcpServer/elicitation/request';
+const toolCall = {
+  threadId: 'thread', turnId: 'turn', serverName: 'fixture', environmentId: 'work', mode: 'form',
+  message: 'PRIVATE', requestedSchema: { type: 'object', properties: {} },
+  _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'view_sample', tool_description: 'PRIVATE',
+    tool_params: { record_id: 'PRIVATE' }, tool_params_display: [{ name: 'record_id', value: 'PRIVATE' }] },
+};
 type Prompt = NonNullable<ReturnType<typeof codexInput>>;
 const labels = ({ input }: Prompt) => input.questions[0].options.map(o => o.label);
 
@@ -54,6 +61,36 @@ test('command approvals distinguish one-time decisions and never offer session o
   assert.deepEqual(prompt.result(['取消本轮']), { decision: 'cancel' });
   assert.throws(() => prompt.result([]));
   assert.throws(() => prompt.result(['acceptForSession']));
+});
+
+test('Codex MCP tool confirmations use single-call elicitation results and keep values on the Node', () => {
+  const prompt = codexInput(elicitation, toolCall, undefined, true)!;
+  assert.equal(prompt.input.kind, 'approval');
+  assert.equal(prompt.input.blocking, true);
+  assert.match(prompt.input.questions[0].text, /fixture.*view_sample.*work.*record_id/s);
+  assert.doesNotMatch(JSON.stringify(prompt.input), /PRIVATE/);
+  assert.deepEqual(labels(prompt), ['允许本次', '拒绝']);
+  assert.deepEqual(prompt.result(['允许本次']), { action: 'accept', content: {}, _meta: null });
+  assert.deepEqual(prompt.result(['拒绝']), { action: 'decline', content: null, _meta: null });
+  assert.throws(() => prompt.result(['acceptForSession']));
+});
+
+test('MCP forms, URLs, verification and uncorrelated calls explain why approval is unavailable', () => {
+  for (const change of [
+    { mode: 'url', url: 'PRIVATE' }, { mode: 'openai/userVerification', challenge: 'PRIVATE' },
+    { mode: 'openai/form' }, { requestedSchema: { type: 'object', properties: { PRIVATE: {} } } },
+    { requestedSchema: { type: 'object', properties: {}, required: ['PRIVATE'] } },
+    { requestedSchema: null }, { _meta: null }, { _meta: { tool_name: 'example' } },
+    { _meta: { codex_approval_kind: 'mcp_tool_call' } }, { serverName: '' }, { turnId: null },
+  ]) {
+    const params = { ...toolCall, ...change };
+    const prompt = codexInput(elicitation, params, undefined, !!params.turnId)!;
+    assert.deepEqual(labels(prompt), ['拒绝']);
+    assert.match(prompt.input.questions[0].text, /无法/);
+    assert.doesNotMatch(JSON.stringify(prompt.input), /PRIVATE/);
+    assert.throws(() => prompt.result(['允许本次']));
+    assert.deepEqual(prompt.result(['拒绝']), { action: 'decline', content: null, _meta: null });
+  }
 });
 
 test('network requests show their destination and respect the available decisions', () => {

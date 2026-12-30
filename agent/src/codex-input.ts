@@ -59,7 +59,37 @@ const decline = { label: '拒绝', result: { decision: 'decline' } };
 const cancel = { label: '取消本轮', result: { decision: 'cancel' } };
 const decisions = [accept, decline, cancel];
 
-export function codexInput(method: string, params: any, changes?: Change[]): Prompt | undefined {
+// Codex uses an empty MCP form for a single tool call. Other elicitations can
+// contain login URLs, challenges or form data that do not belong on a card.
+function mcpElicitation(params: any, activeTurn: boolean): Prompt {
+  const { serverName, environmentId, _meta: meta, requestedSchema: schema } = params;
+  const tool = meta?.codex_approval_kind === 'mcp_tool_call' ? meta.tool_name : undefined;
+  const server = typeof serverName === 'string' && serverName.trim();
+  const name = typeof tool === 'string' && tool.trim();
+  const emptyForm = params.mode === 'form' && schema?.type === 'object' &&
+    schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties) &&
+    !Object.keys(schema.properties).length && (schema.required === undefined ||
+      (Array.isArray(schema.required) && !schema.required.length));
+  const lines = [];
+  if (server) lines.push(`服务 ${server}`);
+  if (name) lines.push(`工具 ${name}`);
+  if (environmentId) lines.push(`环境 ${environmentId}`);
+  const choices = [];
+  if (!activeTurn) lines.push('无法核对当前任务，不能在飞书批准。');
+  else if (!server || !name || !emptyForm) lines.push('此请求需要在支持该操作的客户端处理，无法在飞书单次批准。');
+  else {
+    // Only show argument names. Values may include credentials or private documents.
+    const keys = Array.isArray(meta.tool_params_display)
+      ? meta.tool_params_display.map((p: any) => p?.name).filter((key: unknown) => typeof key === 'string' && key) : [];
+    if (keys.length) lines.push(`参数名 ${keys.join('、')}（值未显示）`);
+    choices.push({ label: '允许本次', result: { action: 'accept', content: {}, _meta: null } });
+  }
+  choices.push({ label: '拒绝', result: { action: 'decline', content: null, _meta: null } });
+  return approval(choices.length > 1 ? '允许本次 MCP 工具调用？' : 'MCP 请求待处理', lines.join('\n'), choices);
+}
+
+export function codexInput(method: string, params: any, changes?: Change[], activeTurn = false): Prompt | undefined {
+  if (method === 'mcpServer/elicitation/request') return mcpElicitation(params, activeTurn);
   if (method === 'item/tool/requestUserInput') {
     return params.questions?.length ? userInput(params.questions, params.isBlocking ?? true) : undefined;
   }

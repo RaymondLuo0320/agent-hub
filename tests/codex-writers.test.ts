@@ -193,6 +193,44 @@ test('different threads are independent; disconnect and closed notifications inv
   assert.deepEqual(current.methods(), ['thread/resume', 'turn/start']);
 });
 
+test('MCP approvals belong to one live Codex turn and expire on resolution or interruption', async () => {
+  const replies: unknown[] = [];
+  const client = new Client((method) => {
+    if (method === 'thread/resume') return { thread: { id: one.localId } };
+    if (method === 'turn/start') return { turn: { id: uid(11) } };
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    assert.fail(method);
+  });
+  client.respond = (id, result) => { replies.push({ id, result }); };
+  const writers = new CodexWriters(async () => client, () => undefined);
+  const prompts = writers.prompts;
+  const request = (id: number, turnId: string | null, threadId = one.localId) => client.emit('serverRequest', {
+    id, method: 'mcpServer/elicitation/request', params: { threadId, turnId, serverName: 'fixture',
+      mode: 'form', requestedSchema: { type: 'object', properties: {} },
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'view_sample' } },
+  });
+  await writers.send(one, 'fixture');
+  request(0, uid(11), two.localId);
+  assert.deepEqual(prompts.list(two.localId), []);
+  for (const turnId of [null, uid(12)]) {
+    request(1, turnId);
+    const prompt = prompts.list(one.localId)[0];
+    assert.deepEqual(prompt.questions[0].options, [{ label: '拒绝' }]);
+    await assert.rejects(prompts.answer(one.localId, prompt.id, ['允许本次']));
+    client.emit('serverRequest/resolved', { threadId: one.localId, requestId: 1 });
+    assert.deepEqual(prompts.list(one.localId), []);
+  }
+  request(0, uid(11));
+  const valid = prompts.list(one.localId)[0];
+  assert.equal(valid.questions[0].options[0].label, '允许本次');
+  await assert.rejects(prompts.answer(two.localId, valid.id, ['允许本次']));
+  client.complete(one.localId, uid(11), 'interrupted');
+  await wait();
+  assert.deepEqual(prompts.list(one.localId), []);
+  await assert.rejects(prompts.answer(one.localId, valid.id, ['允许本次']));
+  assert.deepEqual(replies, []);
+});
+
 test('Codex Work history never starts a writer or uses the desktop bridge', async () => {
   const writers = new CodexWriters(async () => assert.fail('unexpected CLI'), () => assert.fail('unexpected bridge'), undefined, false);
   const session = { ...one, originator: 'codex_work_desktop' };
@@ -333,6 +371,22 @@ test('Orca handoff checks the exact local Desktop thread every time, never repla
   assert.equal(checks.length, 12);
   assert.deepEqual(client.methods(), Array(13).fill('thread/resume'));
   assert.equal(writers.canCancel(one.localId), false);
+});
+
+test('the desktop bridge reports approval and user input waits without requesting turn contents', async () => {
+  const desktop = new CodexDesktopClient('fixture');
+  for (const [type, activeFlags, expected] of [
+    ['active', ['waitingOnApproval'], 'waiting_input'], ['active', ['waitingOnUserInput'], 'waiting_input'],
+    ['active', [], 'running'], ['idle', [], 'idle'], ['notLoaded', [], undefined],
+  ] as const) {
+    desktop.request = async (_method, params: any) => {
+      assert.equal(params.tool, 'read_thread');
+      assert.deepEqual(params.arguments, { threadId: one.localId, includeTurns: false });
+      const thread = { id: one.localId, hostId: 'local', status: { type, activeFlags } };
+      return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ thread }) }] };
+    };
+    assert.equal(await desktop.threadStatus(one.localId), expected);
+  }
 });
 
 test('no send retry or desktop fallback after turn dispatch, malformed reply, or a resume timeout', async () => {

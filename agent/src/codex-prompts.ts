@@ -76,7 +76,7 @@ export class CodexPrompts {
     }
   }
 
-  attach(client: CodexAppServerClient, owns: (threadId: string) => boolean) {
+  attach(client: CodexAppServerClient, owns: (threadId: string, turnId?: string) => boolean) {
     // File approvals only carry an itemId. Keep the path and change kind from item/started.
     const edits = new Map<string, { threadId: string; turnId: string; changes: { path: string; kind: { type: string } }[] }>();
     const clear = (match: (p: { threadId: string; turnId?: string }) => boolean) => {
@@ -93,7 +93,8 @@ export class CodexPrompts {
       if (!owns(params?.threadId)) return;
       const { threadId, turnId, itemId } = params;
       const edit = edits.get(itemId);
-      const prompt = codexInput(method, params, edit && edit.threadId === threadId && edit.turnId === turnId ? edit.changes : undefined);
+      const changes = edit && edit.threadId === threadId && edit.turnId === turnId ? edit.changes : undefined;
+      const prompt = codexInput(method, params, changes, !!turnId && owns(threadId, turnId));
       if (!prompt) return;
       const id = randomUUID();
       this.pending.set(id, { threadId, turnId, client, requestId, input: { ...prompt.input, id },

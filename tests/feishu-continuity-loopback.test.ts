@@ -133,8 +133,10 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
         if (buffered.length < size + 4) return;
         const request = JSON.parse(buffered.subarray(4, size + 4).toString('utf8')) as DesktopRequest;
         buffered = buffered.subarray(size + 4);
-        desktopCalls.push(request);
-        if (request.params.arguments.prompt.includes(inlinePrompt)) {
+        const reading = request.params.tool === 'read_thread';
+        if (reading) assert.deepEqual(request.params.arguments, { threadId: localId, includeTurns: false });
+        else desktopCalls.push(request);
+        if (!reading && request.params.arguments.prompt.includes(inlinePrompt)) {
           // The fixture Agent writes an independent artifact to the directory provided by the import.
           try {
             const fd = openSync(path.join(exportDir, outputName), 'wx');
@@ -143,7 +145,10 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
           }
           catch (error) { artifactError = error; }
         }
-        const response = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { success: true } }));
+        const thread = { id: localId, hostId: 'local', status: { type: 'active', activeFlags: ['waitingOnApproval'] } };
+        const result = reading ? { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ thread }) }] }
+          : { success: true };
+        const response = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }));
         const header = Buffer.alloc(4);
         header.writeUInt32LE(response.length);
         socket.write(Buffer.concat([header, response]));
@@ -496,6 +501,8 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
   const seq = beforeRecall.throughSeq + 4;
   await waitFor('real notice projected to the live Web feed', () =>
     appends.some(append => append.sessionId === sessionId && append.throughSeq === seq));
+  await waitFor('desktop-owned approval', () => live.db.getSession(sessionId)?.status === 'waiting_input');
+  assert.equal(live.db.getSession(sessionId)?.controls?.stop, false);
   const expectedNotice = { sessionId, seq, role: 'user', kind: 'user', time: Date.parse(stamp), text: delegated(notice) };
   const afterRecall = (await webRpc('session.read', { sessionId }))!;
   assert.equal(afterRecall.throughSeq, seq);
@@ -516,6 +523,7 @@ test('The original Desktop topic survives a Hub restart, streams files and mirro
   const localAnswer = 'FIXTURE_DESKTOP_ANSWER';
   await fs.appendFile(rollout, jsonl(turn('local', localPrompt, localAnswer)));
   await waitFor('local Desktop turn ingested', () => live.db.getSession(sessionId)?.lastSeq === seq + 5);
+  assert.equal(live.db.getSession(sessionId)?.status, 'idle', 'terminal history supersedes a Desktop wait');
   await live.topics.flush();
   await live.topics.flush();
   const expectedReplies = [mirror, { root, body: `[\u7528\u6237]\n${localPrompt}` }, { root, body: localAnswer }];

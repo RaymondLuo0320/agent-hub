@@ -173,6 +173,7 @@ export async function main(options: NodeOptions = {}) {
   let ws: WebSocket;
   let connected = false;
   const knownSessions = new Map<string, SessionMeta>();
+  const desktopActivity = new Map<string, { revision: string; status?: SessionMeta['status']; nextRead: number }>();
   const syncedFiles = new Map<string, FileSession>();
   const lastUpserts = new Map<string, string>();
   const provisional = new Map<string, string>();
@@ -272,6 +273,7 @@ export async function main(options: NodeOptions = {}) {
             for (const key of liveWatches) {
               if (!next.has(key)) {
                 liveWatches.delete(key);
+                desktopActivity.delete(key);
                 if (key.startsWith('codex:')) codexWriters.prompts.clearAsync(key.slice('codex:'.length));
                 lastStates.delete(key);
               }
@@ -614,6 +616,7 @@ export async function main(options: NodeOptions = {}) {
         if (key.startsWith('codex:')) codexWriters.prompts.clearAsync(key.slice('codex:'.length));
       }
       liveWatches.clear();
+      desktopActivity.clear();
       if (code === 4001 || code === 4002) {
         console.error('[node] Hub rejected credentials or another Node took this device ID');
         void cleaned.finally(() => process.exit(1));
@@ -953,9 +956,28 @@ export async function main(options: NodeOptions = {}) {
     }
   }
 
+  // Desktop can take over a Hub-created rollout without changing its originator.
+  // Sample only watched, quiet turns. A later file revision supersedes the sample.
+  function observeDesktop(key: string, s: FileSession, pipe: string) {
+    if (!s.revision || !liveWatches.has(key) || s.outcome || s.status === 'waiting_input') {
+      desktopActivity.delete(key);
+      return;
+    }
+    const previous = desktopActivity.get(key);
+    const sample = previous?.revision === s.revision ? previous : { revision: s.revision, nextRead: 0, status: undefined };
+    if (sample.status === 'running' || sample.status === 'waiting_input') s.status = sample.status;
+    if (sample.nextRead > Date.now()) return;
+    sample.nextRead = Infinity;
+    desktopActivity.set(key, sample);
+    void getCodexDesktopClient(pipe).threadStatus(s.localId).then(status => {
+      sample.status = status;
+      sample.nextRead = Date.now() + (status === 'running' || status === 'waiting_input' ? 3000 : 30_000);
+    });
+  }
+
   function sync(full = false, only?: Set<string>, adapterName?: string, strictSnapshot = false, hermesBoundaries?: Set<string>) {
     let available = true;
-    const desktop = hasCodex && Boolean(codexDesktopPipePath());
+    const desktop = hasCodex && codexDesktopPipePath();
     const cli = hasCodex && codexCliAvailable();
     for (const adapter of adapters) {
       if (adapterName && adapter.name !== adapterName) continue;
@@ -982,6 +1004,7 @@ export async function main(options: NodeOptions = {}) {
         if (deferHermes) continue;
         if (adapterName && only && !only.has(key)) continue;
         syncedFiles.delete(key);
+        desktopActivity.delete(key);
         if (adapter instanceof CodexAdapter) codexWriters.prompts.clearAsync(id);
         if (adapter === hermes) hermesResync.delete(key);
         if (dshApiProxy && adapter.name === 'dsh') dshFileVersions.delete(id);
@@ -1007,14 +1030,19 @@ export async function main(options: NodeOptions = {}) {
         }
         if (s.agent === 'codex') {
           if (codexWriters.prompts.list(s.localId).some(input => input.blocking)) s.status = 'waiting_input';
+          const active = codexWriters.canCancel(s.localId);
           const work = s.originator === 'codex_work_desktop';
           if (work && !codexWriters.workEnabled) {
             s.controls = { send: false, stop: false, model: false };
           } else s.controls = s.originator === 'Codex Desktop'
-            ? { send: desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId),
+            ? { send: !!desktop, stop: false, model: cli && !!codexAdapter?.createdHere(s.localId),
               codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }
-            : { send: cli, stop: codexWriters.canCancel(s.localId), model: cli,
+            : { send: cli, stop: active, model: cli,
               ...((work || s.originator === 'agenthub') && { codexHandoff: cli && process.env.CODEX_USE_DAEMON !== '1' }) };
+          // The rollout can be quiet for minutes while our app-server still owns a live turn.
+          if (active && s.status === 'idle' && !s.outcome) s.status = 'running';
+          if (desktop && !active && prev?.revision === s.revision) observeDesktop(key, s, desktop);
+          else desktopActivity.delete(key);
           if (!s.controls.send) codexWriters.prompts.clearAsync(s.localId);
         } else if (s.agent === 'antigravity') {
           s.controls = antigravityControls(s.localId);

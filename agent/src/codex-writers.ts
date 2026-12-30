@@ -55,7 +55,11 @@ export class CodexWriters {
     const client = await this.getClient();
     if (this.watched.has(client)) return client;
     this.watched.add(client);
-    this.prompts.attach(client, id => this.writers.get(id)?.client === client);
+    this.prompts.attach(client, (id, turnId) => {
+      const writer = this.writers.get(id);
+      return writer?.client === client &&
+        (!turnId || writer.active.has(turnId) || writer.pending?.observedId === turnId);
+    });
     client.on('turn/started', ({ threadId, turn }: { threadId?: string; turn?: { id?: string } } = {}) => {
       if (!threadId || !turn?.id) return;
       const writer = this.writers.get(threadId);

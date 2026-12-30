@@ -94,6 +94,10 @@ test('Node routes through cached metadata, preserves create group and acknowledg
     } : tick, delay, ...args);
     let continued = false;
     let orcaLoaded = false;
+    CodexDesktopClient.prototype.threadStatus = async function(threadId) {
+      if (threadId !== 'desktop-fixture') throw new Error('unexpected desktop status lookup');
+      return 'waiting_input';
+    };
     CodexDesktopClient.prototype.hasLoadedThread = async function(threadId) {
       if (threadId !== 'orca-fixture') throw new Error('unexpected lookup');
       if (orcaLoaded) return true;
@@ -138,7 +142,7 @@ test('Node routes through cached metadata, preserves create group and acknowledg
       { id: '', deviceId: '', localId: 'orca-fixture', agent: 'codex', originator: 'orca_desktop', title: 'Home',
         cwd, status: 'idle', createdAt: 1, updatedAt: 1, lastSeq: 1, file: 'orca', generation: 'orca-fixture' },
       { id: '', deviceId: '', localId: 'desktop-fixture', agent: 'codex', originator: 'Codex Desktop', title: 'desktop',
-        cwd, status: 'idle', createdAt: 1, updatedAt: 1, lastSeq: 1, file: 'fixture',
+        cwd, status: 'idle', createdAt: 1, updatedAt: 1, lastSeq: 1, file: 'fixture', revision: 'quiet',
         generation: fs.existsSync(path.join(cwd, 'generation-changed')) ? 'desktop-replaced' : 'desktop-fixture' },
       ...(persisted ? [{ id: '', deviceId: '', localId: '${id}', agent: 'codex', originator: 'agenthub', title: 'created', cwd: 'fixture', status: 'idle',
         outcome: 'success', createdAt: 1, updatedAt: 1, lastSeq: continued ? 6 : 3, file: continued ? 'continuation' : 'created',
@@ -216,7 +220,24 @@ test('Node routes through cached metadata, preserves create group and acknowledg
   const made = await call('session.create', { deviceId: 'fixture', agent: 'codex', cwd: home, group: 'codex' });
   assert.equal(made.payload.result.localId, id);
   assert.equal(received.find(row => row.name === 'session.upsert' && row.payload.session.localId === id)?.payload.session.createdVia, 'codex');
+  const desktopStatus = (status: string) => new Promise<void>(resolve => {
+    function changed(bytes: Buffer) {
+      const frame = JSON.parse(bytes.toString());
+      if (frame.name !== 'session.upsert' || frame.payload.session.localId !== 'desktop-fixture' ||
+          frame.payload.session.status !== status) return;
+      assert.equal(frame.payload.session.controls.stop, false);
+      socket.off('message', changed);
+      resolve();
+    }
+    socket.on('message', changed);
+  });
+  const waiting = desktopStatus('waiting_input');
+  await call('session.watch', { sessions: [{ agent: 'codex', sessionId: 'desktop-fixture' }] });
+  await waiting;
+  const unwatched = desktopStatus('idle');
   assert.equal((await call('session.watch', { sessions: [{ agent: 'codex', sessionId: id }] })).name, 'ack');
+  await unwatched;
+  assert.equal(received.some(m => m.name === 'session.inputs' && m.payload.sessionId === 'desktop-fixture'), false);
   assert.equal(received.some(row => row.name === 'session.prune'), false);
   const payload = { sessionId: id, text: 'private-fixture-text' };
   const work = received.find(row => row.name === 'session.upsert' && row.payload.session.localId === 'work-fixture');
